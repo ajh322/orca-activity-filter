@@ -14,7 +14,7 @@
 Orca 1.4.259 이상이 필요합니다. 큰 창은 Edge나 Chrome이 있으면 앱 창으로 열립니다.
 
 ```sh
-orca plugin install <GitHub 계정>/orca-activity-filter
+orca plugin install ajh322/orca-activity-filter
 ```
 
 코드를 실행하는 플러그인이라 처음에는 승인이 필요하다며 종료 코드 3으로 끝납니다. 이때 받을 권한 목록과 `--approve <fingerprint>`가 붙은 명령이 함께 나옵니다. 아래 「권한」 절과 비교해 본 뒤 그 명령을 그대로 다시 실행하면 켜집니다. 켠 뒤에는 오른쪽 사이드바의 깔때기 아이콘(「활동 꼬리표」)을 누르면 패널이 열립니다.
