@@ -1,0 +1,58 @@
+{
+  "manifestVersion": 2,
+  "id": "activity-filter",
+  "name": "활동 꼬리표 필터",
+  "version": "0.2.0",
+  "description": "끝난 채팅의 마지막 답 첫 줄 꼬리표([확인요청]/[보고]/[AI])로 완료 알림을 걸러 보는 패널과 큰 창. [확인요청]일 때만 데스크톱 알림을 띄운다.",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "feed",
+        "title": "활동 꼬리표",
+        "icon": "filter",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "board.open",
+        "title": "활동 꼬리표: 큰 창으로 보기"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "summary",
+        "text": "꼬리표",
+        "icon": "filter",
+        "tooltip": "활동 꼬리표 — 누르면 큰 창으로 엽니다",
+        "command": "board.open"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ]
+}

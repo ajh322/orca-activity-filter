@@ -1,0 +1,42 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+:root{--bg:#18181b;--fg:#e4e4e7;--muted:#a1a1aa;--border:#3f3f46;--card:#27272a;--accent:#3b82f6;--warning:#f59e0b}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 "Segoe UI","Malgun Gothic",sans-serif;width:340px}
+.head{display:flex;align-items:center;gap:6px;padding:8px 12px;border-bottom:1px solid var(--border);font-weight:600;font-size:12px;color:var(--muted)}
+.wrap{padding:12px;display:flex;flex-direction:column;gap:12px}
+.row{display:flex;justify-content:space-between;align-items:center}
+.icons span{display:inline-block;width:22px;text-align:center;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:4px}
+.chip{border-radius:6px;padding:2px 8px;font-size:11px;border:1px solid var(--border);color:var(--muted)}
+.chip.on.warning{background:var(--warning);color:#1c1917;border-color:var(--warning)}
+.chip.on.accent{background:var(--accent);color:#fff;border-color:var(--accent)}
+.chip.on.neutral{background:#52525b;color:#fff;border-color:#52525b}
+.chip.ghost{border-color:transparent}
+.item{display:flex;gap:8px;padding:8px;border-radius:6px}
+.item.cur{background:var(--card)}
+.ic{width:18px;color:var(--muted)}
+.body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.badge{font-size:10px;border-radius:4px;padding:0 6px}
+.badge.warning{background:#78350f;color:#fde68a}.badge.accent{background:#1e3a8a;color:#bfdbfe}.badge.neutral{background:#3f3f46;color:#d4d4d8}
+.t{font-size:11px;color:var(--muted)}
+.name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.name.b{font-weight:600}
+.pv{font-size:11px}.pv.m{color:var(--muted)}
+</style></head><body>
+<div class="head">▽ 활동 꼬리표</div>
+<div class="wrap">
+<div class="row"><span style="font-weight:600">끝난 채팅 · 안 읽음 3</span><span class="icons"><span>✓</span><span>🗑</span></span></div>
+<div class="chips"><span class="chip on warning">확인요청 2</span><span class="chip on accent">보고 1</span><span class="chip ">AI 2</span><span class="chip on neutral">꼬리표 없음 1</span><span class="chip ghost">전체 6</span></div>
+<div><div class="item cur"><div class="ic">🔔</div><div class="body">
+<div class="row"><span class="badge warning">확인요청</span><span class="t">2분 전</span></div>
+<div class="name b">[Agent] 스토어 · 상세페이지 개편</div>
+<div class="pv ">상세페이지 시안 두 가지를 만들었습니다. 어느 쪽으로 갈지 골라 주세요.</div></div></div><div class="item cur"><div class="ic">📄</div><div class="body">
+<div class="row"><span class="badge accent">보고</span><span class="t">18분 전</span></div>
+<div class="name b">[Agent] 정산 · 11월 정산</div>
+<div class="pv ">11월 매출 정리를 끝내고 시트에 올렸습니다.</div></div></div><div class="item "><div class="ic">ⓘ</div><div class="body">
+<div class="row"><span class="badge neutral">꼬리표 없음</span><span class="t">1시간 전</span></div>
+<div class="name ">[Agent] 스토어 · 라이브 사이트 점검</div>
+<div class="pv m">제출함</div></div></div><div class="item "><div class="ic">🔔</div><div class="body">
+<div class="row"><span class="badge warning">확인요청</span><span class="t">3시간 전</span></div>
+<div class="name ">[Agent] 상품 등록 · 신제품 등록</div>
+<div class="pv m">검색어 20개 후보를 뽑았습니다. 빼야 할 단어가 있는지 봐 주세요.</div></div></div></div>
+<div class="t">필터로 숨긴 항목 2건</div>
+</div></body></html>
