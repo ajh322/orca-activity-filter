@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
+import { runCli } from './reader'
 
 export type RevealResult = { ok: true; workspaceId?: string } | { ok: false; error: string }
 export type Revealer = (sessionId: string) => Promise<RevealResult>
@@ -84,6 +85,66 @@ export const pipeRevealer: Revealer = (sessionId) =>
       res?.ok ? { ok: true, workspaceId: res.workspaceId } : { ok: false, error: res?.refusal?.message ?? '채팅을 열지 못했습니다' },
     (e: unknown): RevealResult => ({ ok: false, error: String((e as Error)?.message ?? e) })
   )
+
+/** Where a chat's tab is: its workspace (`<repo id>::<path>`) and tab, as its own host names them. */
+export type ChatPlace = { worktreeId: string; tabId: string }
+export type Locator = (sessionId: string) => Promise<ChatPlace | null>
+/** Opens a chat that lives on a paired Orca server in this computer's own Orca window. */
+export type RemoteOpener = (place: ChatPlace) => Promise<RevealResult>
+
+/** `structured-agent-session-<id>:<leaf>` names the tab before its last colon. */
+export function tabIdOf(paneKey: string | undefined): string | undefined {
+  const i = paneKey ? paneKey.lastIndexOf(':') : -1
+  return i > 0 ? paneKey!.slice(0, i) : undefined
+}
+
+export const cliLocator: Locator = async (sessionId) => {
+  const list = await runCli(['agent', 'list'])
+  const a = (Array.isArray(list?.agents) ? list.agents : []).find((x: any) => x?.orcaSessionId === sessionId)
+  if (typeof a?.worktreeId !== 'string' || !a.worktreeId) return null
+  return { worktreeId: a.worktreeId, tabId: tabIdOf(a.paneKey) ?? `agent-session:${sessionId}` }
+}
+
+/**
+ * The way Orca's own CLI shows a paired server's terminal here (paired-terminal-desktop-reveal):
+ * this computer's runtime gets `terminal.reveal` with the server as `runtime:<environment id>`, and
+ * its window opens that workspace and activates the tab on the server for this window. It works
+ * for chat tabs too. Each saved server is tried until one has the workspace.
+ */
+export const pipeRemoteOpener: RemoteOpener = async (place) => {
+  const list = await runCli(['environment', 'list']).catch(() => null)
+  const ids: string[] = (Array.isArray(list?.environments) ? list.environments : [])
+    .map((e: any) => e?.id)
+    .filter((id: unknown): id is string => typeof id === 'string' && !!id)
+  if (!ids.length) return { ok: false, error: '이 컴퓨터의 Orca에 연결된 서버가 없습니다' }
+  let error = 'Orca 창에서 그 채팅을 찾지 못했습니다'
+  for (const id of ids) {
+    try {
+      const r = await runtimeCall('terminal.reveal', { ...place, executionHostId: `runtime:${encodeURIComponent(id)}` })
+      if (r?.reveal?.navigated) return { ok: true, workspaceId: place.worktreeId }
+    } catch (e) {
+      error = String((e as Error)?.message ?? e)
+    }
+  }
+  return { ok: false, error }
+}
+
+const LOCATOR = Symbol.for('activity-filter.locator')
+const OPENER = Symbol.for('activity-filter.remoteOpener')
+const slots = globalThis as unknown as Record<symbol, any>
+
+export function getLocator(): Locator {
+  return slots[LOCATOR] ?? cliLocator
+}
+
+export function getRemoteOpener(): RemoteOpener {
+  return slots[OPENER] ?? pipeRemoteOpener
+}
+
+export function setRemoteOpening(locator: Locator | null, opener: RemoteOpener | null): void {
+  slots[LOCATOR] = locator ?? undefined
+  slots[OPENER] = opener ?? undefined
+}
 
 // On globalThis for the same reason as the reader: tests swap it out.
 const KEY = Symbol.for('activity-filter.revealer')

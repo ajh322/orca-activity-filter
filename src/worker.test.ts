@@ -3,7 +3,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import { retrying, setReader, shared, type ReadResult } from './reader'
 import { setMessenger, type MessageQuery } from './message'
-import { setRevealer } from './reveal'
+import { setRemoteOpening, setRevealer, tabIdOf } from './reveal'
 import { setReplier, type ReplyQuery } from './reply'
 import { compareVersions, manifestUrlOf, setUpdater } from './update'
 import { bytesOf, chunkEntries, CHUNK_BYTES, EXPIRE_MS, MAX_ENTRIES, MAX_FEED_BYTES, MAX_KEPT, trimEntries } from './worker'
@@ -735,10 +735,13 @@ test('with the board address set, the list, filter and actions follow the other 
         calls.push(`remove ${ids.join(',')}`)
         office = { ...office, entries: office.entries.filter((e) => !ids.includes(e.id)) }
         officeBoard.push(office)
-      }
+      },
+      where: async () => ({ ok: true, sessionId: SID, worktreeId: 'repo1::C:/ws', tabId: `structured-agent-session-${SID}` })
     },
     0
   )
+  const shownHere: unknown[] = []
+  setRemoteOpening(null, async (place) => (shownHere.push(place), { ok: true }))
   const url = officeBoard.url
   setReader(async () => reply('[확인요청] 이 컴퓨터의 채팅'))
   const host = mockHost({
@@ -766,8 +769,11 @@ test('with the board address set, the list, filter and actions follow the other 
   assert.equal(m.text, '전문 o2')
   const rp: any = await worker.request('feed.reply', { id: 'o2', text: '네' })
   assert.equal(rp.ok, true)
+  // Opening shows the chat in this computer's window, at the place the other computer gives,
+  // and leaves the other computer's screen alone.
   const op: any = await worker.request('feed.open', { id: 'o2' })
   assert.equal(op.opened, true)
+  assert.deepEqual(shownHere, [{ worktreeId: 'repo1::C:/ws', tabId: `structured-agent-session-${SID}` }])
   await worker.request('feed.remove', { ids: ['o2'] })
   await until(() => feed().length === 1)
 
@@ -784,15 +790,34 @@ test('with the board address set, the list, filter and actions follow the other 
   officeBoard.push(office)
   await until(() => (host.data().storage.filter as any)?.ai === true)
   assert.deepEqual(calls.filter((c) => c.startsWith('filter')), ['filter false'])
-  assert.deepEqual(calls.filter((c) => !c.startsWith('filter')), ['read o1', 'reply o2 네', 'open o2', 'remove o2'])
+  assert.deepEqual(calls.filter((c) => !c.startsWith('filter')), ['read o1', 'reply o2 네', 'read o2', 'remove o2'])
 
-  // The big window opens the other computer's board.
+  // The big window is this computer's own, showing the copied list.
   launched.length = 0
   await worker.request('board.open')
-  assert.deepEqual(launched, [url])
+  assert.deepEqual(launched, [await main.boardUrl()])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
   await officeBoard.close()
+  setRemoteOpening(null, null)
+  setReader(null)
+})
+
+test('a chat tab is named by the pane key before its last colon, and the board tells where a chat is', async () => {
+  assert.equal(tabIdOf(`structured-agent-session-${SID}:0c127944`), `structured-agent-session-${SID}`)
+  assert.equal(tabIdOf(undefined), undefined)
+  setReader(async () => reply('[보고] 끝'))
+  setRemoteOpening(async (sid) => (sid === SID ? { worktreeId: 'repo1::C:/ws', tabId: 'tab-9' } : null), null)
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
+  const worker = await mountWorker(main, { host })
+  await worker.emit('agent.status.changed', done(10))
+  await main.whenIdle()
+  const id = (host.data().storage.feed as any[])[0].id
+  const local = new URL((await main.boardUrl())!)
+  const where = await (await fetch(`${local.origin}/api/where?t=${local.searchParams.get('t')}&id=${id}`)).json()
+  assert.deepEqual(where, { ok: true, sessionId: SID, worktreeId: 'repo1::C:/ws', tabId: 'tab-9' })
+  await worker.deactivate()
+  setRemoteOpening(null, null)
   setReader(null)
 })
 

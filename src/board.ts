@@ -24,6 +24,8 @@ export type BoardActions = {
   /** The ids the window shows now (filter and search applied). */
   markRead(ids: string[]): Promise<void>
   remove(ids: string[]): Promise<void>
+  /** Where an entry's chat tab is, so another computer paired to this one can open it itself. */
+  where?(id: string): Promise<{ ok: boolean; sessionId?: string; worktreeId?: string; tabId?: string; error?: string }>
 }
 
 export type Board = {
@@ -56,6 +58,8 @@ export async function startBoard(token: string, actions: BoardActions, port = PR
     }
     if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, await actions.state())
     if (req.method === 'GET' && url.pathname === '/api/message') return send(res, 200, await actions.message(url.searchParams.get('id') ?? ''))
+    if (req.method === 'GET' && url.pathname === '/api/where' && actions.where)
+      return send(res, 200, await actions.where(url.searchParams.get('id') ?? ''))
     if (req.method === 'GET' && url.pathname === '/api/events') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' })
       res.write(`event: state\ndata: ${JSON.stringify(await actions.state())}\n\n`)

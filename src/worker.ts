@@ -9,7 +9,7 @@ import { getMessenger, type MessageResult } from './message'
 import { getReader, type Reader } from './reader'
 import { agentLabelOf, getAgentOf, getReplier, replyMessage, type ReplyResult } from './reply'
 import { followRemote, parseRemote, remoteCall, type Remote } from './remote'
-import { getRevealer } from './reveal'
+import { getLocator, getRemoteOpener, getRevealer } from './reveal'
 import { getUpdater, type UpdateInfo } from './update'
 import { cleanOutput, getRuns, isRunGoing, lastAgentMessage, matchRun, type Run } from './schedule'
 import { cut, fingerprint, parseTag, sessionIdFromPaneKey } from './tags'
@@ -543,24 +543,37 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /**
-   * A chat of the other computer: shown on this one when its Orca can find it, else the other
-   * computer opens it (and marks it read) as its own board would.
+   * A chat of the other computer, opened in this computer's Orca window (paired to that one): the
+   * other computer says where its tab is, and this runtime shows it (reveal.ts). The other
+   * computer's own screen is left alone.
    */
   async function openRemote(r: Remote, entry: Entry): Promise<{ opened: boolean; error?: string }> {
-    if (entry.sessionId && !entry.terminalId) {
-      const here = await getRevealer()(entry.sessionId).catch((e: unknown) => ({ ok: false as const, error: String(e) }))
-      if (here.ok) {
-        await markRead([entry.id]).catch(() => undefined)
-        return { opened: true }
-      }
+    await markRead([entry.id]).catch(() => undefined)
+    if (!entry.sessionId || entry.terminalId) return { opened: false, error: '터미널 에이전트는 이 컴퓨터에서 열 수 없습니다' }
+    const where = await remoteCall(r, `/api/where?id=${encodeURIComponent(entry.id)}`).catch((e: unknown) => ({
+      ok: false,
+      error: String((e as Error)?.message ?? e)
+    }))
+    if (!where?.ok || typeof where.worktreeId !== 'string') {
+      return { opened: false, error: where?.error ?? '사무실 보드가 채팅 위치를 알려 주지 않았습니다 (사무실 플러그인을 업데이트해 주세요)' }
     }
-    try {
-      const res = await remoteCall(r, '/api/open', { id: entry.id })
-      await pull(r).catch(() => undefined)
-      return res
-    } catch (e) {
-      return { opened: false, error: String((e as Error)?.message ?? e) }
-    }
+    const tabId = typeof where.tabId === 'string' ? where.tabId : `agent-session:${entry.sessionId}`
+    const res = await getRemoteOpener()({ worktreeId: where.worktreeId, tabId }).catch((e: unknown) => ({
+      ok: false as const,
+      error: String((e as Error)?.message ?? e)
+    }))
+    orca.log(`open remote chat ${entry.sessionId}: ${res.ok ? 'shown' : `not shown (${res.error})`}`)
+    return res.ok ? { opened: true } : { opened: false, error: res.error }
+  }
+
+  /** Where an entry's chat tab is on this computer, for a paired computer's board (openRemote). */
+  async function whereOf(id: string): Promise<{ ok: boolean; sessionId?: string; worktreeId?: string; tabId?: string; error?: string }> {
+    const entry = (await load()).find((e) => e.id === id)
+    if (!entry) return { ok: false, error: '항목이 없습니다' }
+    if (!entry.sessionId || entry.terminalId) return { ok: false, error: '터미널 에이전트는 다른 컴퓨터에서 열 수 없습니다' }
+    const place = await getLocator()(entry.sessionId).catch(() => null)
+    if (!place) return { ok: false, error: '그 채팅을 찾지 못했습니다 (닫혔거나 지워졌을 수 있습니다)' }
+    return { ok: true, sessionId: entry.sessionId, ...place }
   }
 
   // The status bar says at a glance what is unread and which tags the filter hides; open board
@@ -632,7 +645,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         message: messageOf,
         reply: replyTo,
         markRead: async (ids) => void (await markRead(ids)),
-        remove: async (ids) => void (await remove(ids))
+        remove: async (ids) => void (await remove(ids)),
+        where: whereOf
       },
       boardOptions.port
     ).then(async (b) => {
@@ -646,15 +660,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   }))
 
   async function openBoard(): Promise<{ opened: boolean; url?: string; error?: string }> {
-    await ready
-    if (remote) {
-      try {
-        boardOptions.launch(remote.url)
-        return { opened: true, url: remote.url }
-      } catch (e) {
-        return { opened: false, url: remote.url, error: String((e as Error)?.message ?? e) }
-      }
-    }
+    // With the board address set this computer's own window still opens: it shows the copied list,
+    // and opening a chat there shows it here, not on the other computer's screen.
     const b = await board
     if (!b) return { opened: false, error: '큰 창용 서버를 시작하지 못했습니다' }
     try {
