@@ -3,7 +3,7 @@
   "id": "activity-filter",
   "name": "활동 꼬리표 필터",
   "version": "0.2.0",
-  "description": "끝난 채팅의 마지막 답 첫 줄 꼬리표([확인요청]/[보고]/[AI])로 완료 알림을 걸러 보는 패널과 큰 창. [확인요청]일 때만 데스크톱 알림을 띄운다.",
+  "description": "끝난 채팅의 마지막 답 첫 줄 꼬리표([확인요청]/[보고]/[AI])로 완료 알림을 걸러 보는 패널과 큰 창.",
   "engines": {
     "orca": ">=1.4.259"
   },
@@ -44,9 +44,6 @@
   "capabilities": [
     {
       "kind": "agent:read"
-    },
-    {
-      "kind": "notifications:show"
     },
     {
       "kind": "storage:own"

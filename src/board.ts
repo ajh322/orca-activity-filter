@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
+import type { MessageResult } from './message'
 import type { Entry, Filter } from './protocol'
 import { boardPage } from './board-page'
 
@@ -14,6 +15,10 @@ export type BoardActions = {
   state(): Promise<BoardState>
   setFilter(filter: unknown): Promise<void>
   open(id: string): Promise<{ opened: boolean; error?: string }>
+  /** The full answer behind an entry, read from the chat when asked. */
+  message(id: string): Promise<MessageResult>
+  /** Sends `text` to the entry's chat as a reply to its answer. */
+  reply(id: string, text: string): Promise<{ ok: boolean; error?: string }>
   /** The ids the window shows now (filter and search applied). */
   markRead(ids: string[]): Promise<void>
   remove(ids: string[]): Promise<void>
@@ -49,6 +54,7 @@ export async function startBoard(token: string, actions: BoardActions, port = PR
       return void res.end(boardPage(token))
     }
     if (req.method === 'GET' && url.pathname === '/api/state') return send(res, 200, await actions.state())
+    if (req.method === 'GET' && url.pathname === '/api/message') return send(res, 200, await actions.message(url.searchParams.get('id') ?? ''))
     if (req.method === 'GET' && url.pathname === '/api/events') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' })
       res.write(`event: state\ndata: ${JSON.stringify(await actions.state())}\n\n`)
@@ -60,6 +66,7 @@ export async function startBoard(token: string, actions: BoardActions, port = PR
       const body = await readJson(req)
       if (url.pathname === '/api/filter') return (await actions.setFilter(body.filter), send(res, 200, { ok: true }))
       if (url.pathname === '/api/open') return send(res, 200, await actions.open(String(body.id ?? '')))
+      if (url.pathname === '/api/reply') return send(res, 200, await actions.reply(String(body.id ?? ''), String(body.text ?? '')))
       if (url.pathname === '/api/read') {
         await actions.markRead(idsOf(body))
         return send(res, 200, { ok: true })

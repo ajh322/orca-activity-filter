@@ -18,6 +18,7 @@ import {
   update
 } from 'orca'
 import {
+  categoryOf,
   DEFAULT_FILTER,
   FEED_KEY,
   FILTER_KEY,
@@ -42,13 +43,15 @@ const error = atom<string | null>(null)
 
 const TONE: Record<Tag, 'warning' | 'accent' | 'neutral'> = {
   confirm: 'warning',
+  scheduled: 'accent',
   report: 'accent',
   ai: 'neutral',
   none: 'neutral'
 }
 
-const ICON: Record<Tag, 'bell' | 'file-text' | 'bot' | 'info'> = {
+const ICON: Record<Tag, 'bell' | 'calendar' | 'file-text' | 'bot' | 'info'> = {
   confirm: 'bell',
+  scheduled: 'calendar',
   report: 'file-text',
   ai: 'bot',
   none: 'info'
@@ -66,7 +69,7 @@ function toggle(tag: Tag): void {
 }
 
 function showAll(): void {
-  set(filter, { confirm: true, report: true, ai: true, none: true })
+  set(filter, { confirm: true, scheduled: true, report: true, ai: true, none: true })
 }
 
 async function open(id: string): Promise<void> {
@@ -95,14 +98,18 @@ function showError(e: unknown): void {
 
 function renderItem(e: Entry) {
   const w = e.workspace.trim()
-  const c = e.chat.trim()
+  const c = e.chat.trim() || (e.runTitle ?? '').trim()
   // "[Agent] 팀장 · [Agent] 팀장 - Home" reads as "[Agent] 팀장 - Home".
   const where = !w || !c ? w || c || '(이름 없음)' : c.startsWith(w) ? c : `${w} · ${c}`
+  const cat = categoryOf(e)
   return (
-    <ListItem key={e.id} icon={ICON[e.tag]} current={!e.read} onPress={() => open(e.id)}>
+    <ListItem key={e.id} icon={ICON[cat]} current={!e.read} onPress={() => open(e.id)}>
       <Stack gap="xs">
         <Row gap="xs" justify="between">
-          <Badge tone={TONE[e.tag]}>{TAG_LABEL[e.tag]}</Badge>
+          <Row gap="xs">
+            <Badge tone={TONE[cat]}>{TAG_LABEL[cat]}</Badge>
+            {cat === 'scheduled' && (e.tag === 'confirm' || e.tag === 'report') ? <Badge tone={TONE[e.tag]}>{TAG_LABEL[e.tag]}</Badge> : null}
+          </Row>
           <Text size="xs" muted>
             <RelativeTime at={e.at} />
           </Text>
@@ -132,9 +139,9 @@ export default function Panel() {
   const list = entriesOf(read(feed))
   const f = normalizeFilter(read(filter))
   const err = read(error)
-  const counts: Record<Tag, number> = { confirm: 0, report: 0, ai: 0, none: 0 }
-  for (const e of list) counts[e.tag]++
-  const shown = list.filter((e) => f[e.tag])
+  const counts: Record<Tag, number> = { confirm: 0, scheduled: 0, report: 0, ai: 0, none: 0 }
+  for (const e of list) counts[categoryOf(e)]++
+  const shown = list.filter((e) => f[categoryOf(e)])
   const unread = shown.filter((e) => !e.read).length
   const sum = filterSummary(f)
   const hiddenCount = list.length - shown.length

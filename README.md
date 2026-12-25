@@ -4,7 +4,7 @@
 
 - 오른쪽 사이드바 패널과 따로 띄우는 큰 창, 두 곳에서 볼 수 있습니다.
 - 꼬리표별로 켜고 끌 수 있고, 기본값은 `[AI]`를 숨깁니다.
-- `[확인요청]`으로 끝난 채팅에만 데스크톱 알림을 한 번 띄웁니다.
+- 알림은 따로 띄우지 않습니다. Orca가 보내는 알림은 눌렀을 때 그 채팅으로 가지만, 플러그인 알림은 그렇게 할 수 없어서 같은 답에 알림만 두 번 오기 때문입니다.
 - 항목을 누르면 Orca에서 그 채팅 탭을 엽니다.
 
 ![큰 창 미리보기](docs/board-preview.png)
@@ -67,7 +67,6 @@ orca plugin install ajh322/orca-activity-filter
 | capability | 쓰는 곳 |
 | --- | --- |
 | `agent:read` | 채팅 완료 이벤트(`agent.status.changed`) 받기 |
-| `notifications:show` | `[확인요청]` 데스크톱 알림 |
 | `storage:own` | 목록과 필터 저장 |
 | `workspace:write` | 항목을 눌렀을 때 워크스페이스·터미널 열기, 상태 표시줄 갱신 |
 

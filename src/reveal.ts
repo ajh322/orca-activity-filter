@@ -1,9 +1,10 @@
-// Opens a chat's own tab in Orca by its session id.
-// The plugin host API can only show a workspace or focus a terminal, and chats are not terminals.
-// Orca's runtime has `agentSession.reveal`, which opens and activates a chat tab; this calls it the
-// way the `orca` CLI talks to the runtime: one JSON line over the local named pipe (or socket)
-// listed in orca-runtime.json, with that file's auth token. It is not a documented plugin API, so
-// every failure here falls back to the documented `workspace.open`.
+// Talks to Orca's runtime the way the `orca` CLI does: one JSON line over the local named pipe
+// (or socket) listed in orca-runtime.json, with that file's auth token. None of this is a
+// documented plugin API, so every caller has a fallback.
+//
+// Opening a chat: the plugin host API can only show a workspace or focus a terminal, and chats
+// are not terminals. The runtime's `agentSession.reveal` opens and activates a chat tab; when it
+// fails the worker falls back to the documented `workspace.open`.
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
@@ -24,34 +25,36 @@ function runtimeFile(): string {
   return join(dir, 'orca-runtime.json')
 }
 
-export const pipeRevealer: Revealer = (sessionId) =>
-  new Promise((resolve) => {
+/** Calls one runtime method. Resolves with its `result`; rejects with a short Korean reason. */
+export function runtimeCall(method: string, params: Record<string, unknown>, timeoutMs = 8000): Promise<any> {
+  return new Promise((resolve, reject) => {
     let runtime: any
     try {
       runtime = JSON.parse(readFileSync(runtimeFile(), 'utf8'))
     } catch (e) {
-      return resolve({ ok: false, error: `Orca 실행 정보를 읽지 못했습니다: ${String((e as Error)?.message ?? e)}` })
+      return reject(new Error(`Orca 실행 정보를 읽지 못했습니다: ${String((e as Error)?.message ?? e)}`))
     }
     const transports: any[] = Array.isArray(runtime?.transports) ? runtime.transports : []
     const t = transports.find((x) => x?.kind === 'named-pipe' || x?.kind === 'unix-socket' || x?.kind === 'unix') ?? transports[0]
     const endpoint: string | undefined = t?.endpoint ?? t?.path
-    if (!endpoint || typeof runtime?.authToken !== 'string') return resolve({ ok: false, error: 'Orca 연결 정보가 없습니다' })
+    if (!endpoint || typeof runtime?.authToken !== 'string') return reject(new Error('Orca 연결 정보가 없습니다'))
 
     const id = randomUUID()
     let buf = ''
     let settled = false
-    const finish = (r: RevealResult) => {
+    const finish = (err: Error | null, result?: unknown) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
       sock.destroy()
-      resolve(r)
+      if (err) reject(err)
+      else resolve(result)
     }
-    const timer = setTimeout(() => finish({ ok: false, error: '응답이 없습니다' }), 8000)
+    const timer = setTimeout(() => finish(new Error('응답이 없습니다')), timeoutMs)
     const sock = createConnection(endpoint)
     sock.setEncoding('utf8')
     sock.on('connect', () => {
-      sock.write(JSON.stringify({ id, authToken: runtime.authToken, method: 'agentSession.reveal', params: { sessionId } }) + '\n')
+      sock.write(JSON.stringify({ id, authToken: runtime.authToken, method, params }) + '\n')
     })
     sock.on('data', (chunk: string) => {
       buf += chunk
@@ -66,14 +69,21 @@ export const pipeRevealer: Revealer = (sessionId) =>
           continue
         }
         if (msg?.id !== id) continue // keepalive frames
-        const res = msg.result
-        if (msg.ok && res?.ok) return finish({ ok: true, workspaceId: res.workspaceId })
-        return finish({ ok: false, error: res?.refusal?.message ?? msg.error?.message ?? msg.error?.code ?? '채팅을 열지 못했습니다' })
+        if (msg.ok) return finish(null, msg.result)
+        return finish(new Error(msg.error?.message ?? msg.error?.code ?? `${method} 실패`))
       }
     })
-    sock.on('error', (e: Error) => finish({ ok: false, error: e.message }))
-    sock.on('close', () => finish({ ok: false, error: '연결이 끊겼습니다' }))
+    sock.on('error', (e: Error) => finish(e))
+    sock.on('close', () => finish(new Error('연결이 끊겼습니다')))
   })
+}
+
+export const pipeRevealer: Revealer = (sessionId) =>
+  runtimeCall('agentSession.reveal', { sessionId }).then(
+    (res: any): RevealResult =>
+      res?.ok ? { ok: true, workspaceId: res.workspaceId } : { ok: false, error: res?.refusal?.message ?? '채팅을 열지 못했습니다' },
+    (e: unknown): RevealResult => ({ ok: false, error: String((e as Error)?.message ?? e) })
+  )
 
 // On globalThis for the same reason as the reader: tests swap it out.
 const KEY = Symbol.for('activity-filter.revealer')

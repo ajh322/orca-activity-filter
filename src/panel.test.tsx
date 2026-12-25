@@ -58,3 +58,25 @@ test('empty storage shows the empty state', async () => {
   assert.match(JSON.stringify(view.tree()), /아직 끝난 채팅이 없습니다/)
   await view.unmount()
 })
+
+test('a scheduled run is counted under 예약, shows its own tag beside it, and hides with the 예약 chip', async () => {
+  const at = Date.now() - 60_000
+  const feed = [
+    { id: 'r1', tag: 'confirm', scheduled: true, runId: 'run-1', automationId: 'a', runTitle: '월요일 공고 조회 run 1', preview: '다시 로그인해 주세요', workspace: '[Agent] 지원사업', chat: '월요일 공고 조회 run 1', at, read: false, terminalId: 'term_1' },
+    { id: 'c1', tag: 'confirm', preview: '시안을 골라 주세요', workspace: '[Agent] 스토어', chat: '상세페이지', at: at - 1000, read: false, sessionId: 'a1' },
+    { id: 'b1', tag: 'report', scheduled: true, runId: 'run-9', automationId: 'b', runTitle: '메일 확인 run 9', preview: '새 메일 없음', workspace: '글루티', chat: '', at: at - 2000, read: false, sessionId: 'b1' }
+  ]
+  const host = mockHost({ capabilities: ['storage:own'], storage: { feed: feed as any } })
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ role: 'button', text: /^예약 2$/ }))
+  // A bot run without a tab name shows the run's name.
+  assert.ok(view.find({ text: /글루티 · 메일 확인 run 9/ }))
+  assert.ok(view.find({ role: 'button', text: /^확인요청 1$/ }))
+  assert.ok(view.find({ text: /다시 로그인해 주세요/ }))
+  await view.press({ role: 'button', text: /^예약/ })
+  assert.equal(view.find({ text: /다시 로그인해 주세요/ }), null)
+  assert.ok(view.find({ text: /시안을 골라 주세요/ }))
+  assert.equal((host.data().storage.filter as any).scheduled, false)
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
+})

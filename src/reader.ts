@@ -6,7 +6,15 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-export type ReadQuery = { paneKey: string; sessionId?: string; terminalId?: string }
+export type ReadQuery = {
+  paneKey: string
+  sessionId?: string
+  terminalId?: string
+  /** Names the workspace of a chat Orca does not list (a bot's background run). */
+  workspaceId?: string
+  /** Do not read the answer of a chat last active before this time. */
+  activeSince?: number
+}
 
 export type ReadResult = {
   sessionId?: string
@@ -18,6 +26,11 @@ export type ReadResult = {
   worktreeId?: string
   /** The full last assistant message, or null when none could be read. */
   text: string | null
+  /** Assistant messages of the same stretch before `text` (no user message in between), oldest first.
+   *  A turn started by a background task can end right after another, so its 확인요청 is not last. */
+  earlier?: string[]
+  /** When the chat was last really active (chats only; a terminal agent's time is not reliable). */
+  activeAt?: number
   /** State the transcript reports for its latest turn (`working` = reply may not be there yet). */
   state?: string
 }
@@ -32,6 +45,8 @@ type ListedAgent = {
   worktreeId?: string
   lastAssistantMessage?: string
   state?: string
+  kind?: string
+  updatedAt?: number
 }
 
 let cliPath: string | undefined
@@ -62,7 +77,7 @@ function resolveCli(): string {
   return cliPath
 }
 
-function runCli(args: string[]): Promise<any> {
+export function runCli(args: string[]): Promise<any> {
   return new Promise((resolve, reject) => {
     execFile(
       resolveCli(),
@@ -82,34 +97,88 @@ function runCli(args: string[]): Promise<any> {
   })
 }
 
-function lastAssistant(entries: any[]): string | null {
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i]
-    if (e && e.kind === 'message' && e.role === 'assistant' && typeof e.text === 'string' && e.text.trim()) {
-      return e.text
+const isAnswer = (e: any) =>
+  !!e && e.kind === 'message' && e.role === 'assistant' && typeof e.text === 'string' && !!e.text.trim()
+
+/** The last assistant message, and the ones before it back to the previous user message. */
+export function lastAssistant(entries: any[]): { text: string | null; earlier: string[] } {
+  let i = entries.length - 1
+  while (i >= 0 && !isAnswer(entries[i])) i--
+  if (i < 0) return { text: null, earlier: [] }
+  const earlier: string[] = []
+  for (let j = i - 1; j >= 0; j--) {
+    const e = entries[j]
+    if (e && e.kind === 'message' && e.role === 'user') break
+    if (isAnswer(e)) earlier.unshift(e.text)
+  }
+  return { text: entries[i].text, earlier }
+}
+
+/**
+ * Lets callers that ask at the same moment share one run. A caller never joins a run that has already
+ * started, as that one may show the state from before its event; all who come meanwhile share the next.
+ */
+export function shared<T>(run: () => Promise<T>): () => Promise<T> {
+  let last: Promise<unknown> = Promise.resolve()
+  let next: Promise<T> | undefined
+  return () => {
+    if (next) return next
+    const mine = last.then(() => {
+      next = undefined
+      return run()
+    })
+    next = mine
+    last = mine.catch(() => undefined)
+    return mine
+  }
+}
+
+/** Orca refuses some calls while busy (`runtime_unavailable`), so a failed one is tried again. */
+export async function retrying<T>(run: () => Promise<T>, tries = 4, waitMs = 1000): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await run()
+    } catch (e) {
+      if (i >= tries) throw e
+      await new Promise((r) => setTimeout(r, waitMs))
     }
   }
-  return null
 }
+
+// Orca can report 100+ chats within a second; one list call answers them all.
+const listAgents = shared(() =>
+  retrying(async (): Promise<ListedAgent[]> => {
+    const list = await runCli(['agent', 'list'])
+    if (!Array.isArray(list?.agents)) throw new Error('no agent list')
+    return list.agents
+  })
+)
 
 export const cliReader: Reader = async (q) => {
   let listed: ListedAgent | undefined
+  let workspace: string | undefined
   try {
-    const list = await runCli(['agent', 'list'])
-    const agents: ListedAgent[] = Array.isArray(list?.agents) ? list.agents : []
+    const agents = await listAgents()
     listed =
       agents.find((a) => a.paneKey === q.paneKey) ??
       (q.sessionId ? agents.find((a) => a.orcaSessionId === q.sessionId) : undefined)
+    workspace =
+      listed?.workspace ?? (q.workspaceId ? agents.find((a) => a.worktreeId === q.workspaceId)?.workspace : undefined)
   } catch {
     // Fall through: `agent read` alone may still work when we know the session id.
   }
   const sessionId = q.sessionId ?? listed?.orcaSessionId
+  const activeAt = listed?.kind === 'chat' && typeof listed.updatedAt === 'number' ? listed.updatedAt : undefined
+  const idle = !!activeAt && q.activeSince !== undefined && activeAt < q.activeSince
   let text: string | null = null
+  let earlier: string[] | undefined
   let state: string | undefined
-  if (sessionId) {
+  if (sessionId && !idle) {
     try {
-      const read = await runCli(['agent', 'read', `orca_session_id:${sessionId}`, '--limit', '8'])
-      text = lastAssistant(Array.isArray(read?.entries) ? read.entries : [])
+      const read = await runCli(['agent', 'read', `orca_session_id:${sessionId}`, '--limit', '20'])
+      const got = lastAssistant(Array.isArray(read?.entries) ? read.entries : [])
+      text = got.text
+      earlier = got.earlier.length ? got.earlier : undefined
       state = typeof read?.state === 'string' ? read.state : undefined
     } catch {
       // Use the list's shortened copy below.
@@ -118,10 +187,12 @@ export const cliReader: Reader = async (q) => {
   if (!text && listed?.lastAssistantMessage) text = listed.lastAssistantMessage
   return {
     sessionId,
-    workspace: listed?.workspace,
+    workspace,
     chat: listed?.title,
     worktreeId: listed?.worktreeId,
+    activeAt,
     text,
+    earlier,
     state
   }
 }

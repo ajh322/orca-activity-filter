@@ -1,17 +1,83 @@
 // Watches chats finish, reads the first line of each last answer, and keeps a short tagged feed.
 // Storage holds only: tag, first-line preview (~100 chars), workspace and chat names, times, ids.
+// A full answer is read from the chat's history only when the board asks for it, and not stored.
 import { randomBytes } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { openAppWindow, PREFERRED_PORT, startBoard, type Board, type BoardState } from './board'
-import { FEED_KEY, FILTER_KEY, filterSummary, normalizeFilter, TAG_LABEL, type Entry } from './protocol'
-import { getReader } from './reader'
+import { categoryOf, FEED_KEY, FILTER_KEY, filterSummary, normalizeFilter, TAG_LABEL, type Entry } from './protocol'
+import { getMessenger, type MessageResult } from './message'
+import { getReader, type Reader } from './reader'
+import { agentLabelOf, getAgentOf, getReplier, replyMessage, type ReplyResult } from './reply'
 import { getRevealer } from './reveal'
+import { cleanOutput, getRuns, isRunGoing, lastAgentMessage, matchRun, type Run } from './schedule'
 import { cut, fingerprint, parseTag, sessionIdFromPaneKey } from './tags'
 
 const FEED = FEED_KEY
+const PORT_KEY = 'boardPort'
 const TOKEN_KEY = 'boardToken'
+/** The last answer's fingerprint per chat. Outlives the entry, so a deleted answer stays deleted. */
+const SEEN_KEY = 'seen'
+const MAX_SEEN = 2000
+/** Orca repeats `done` for long-idle chats (every 35 minutes, seen in 1.4.315): one this much later
+ *  than the chat's last activity is a repeat, not a new answer. */
+const REPLAY_MS = 10 * 60_000
 const STATUS_ID = 'summary'
+/** Newest answers kept in each category (categoryOf), read or not. */
 export const MAX_ENTRIES = 200
+/** Unread 확인요청 and 보고, and each scheduled run's latest answer, stay this long even past MAX_ENTRIES. */
+export const KEEP_UNREAD_MS = 14 * 24 * 60 * 60_000
+/** Hard ceiling per category, kept ones included. */
+export const MAX_KEPT = 300
+
+/**
+ * Which entries to keep, in their original order. Each category (확인요청, 예약, 보고, AI, 꼬리표 없음)
+ * has its own room, so one never pushes out another: a flood of unread 보고 cannot drop a 확인요청.
+ * In a category, unread 확인요청/보고 and each scheduled run's latest unread answer stay for
+ * KEEP_UNREAD_MS (up to MAX_KEPT); the newest others fill up to MAX_ENTRIES.
+ */
+export function trimEntries(entries: readonly Entry[], now = Date.now()): Entry[] {
+  const runLatest = new Set<string>()
+  const seenRuns = new Set<string>()
+  for (const e of entries) {
+    if (e.runId && !seenRuns.has(e.runId)) {
+      seenRuns.add(e.runId)
+      runLatest.add(e.id)
+    }
+  }
+  const asks = (e: Entry) => e.tag === 'confirm' || e.tag === 'report'
+  const guarded = (e: Entry) => !e.read && now - e.at < KEEP_UNREAD_MS && (asks(e) || runLatest.has(e.id))
+  const byCategory = new Map<string, Entry[]>()
+  for (const e of entries) {
+    const c = categoryOf(e)
+    const list = byCategory.get(c)
+    if (list) list.push(e)
+    else byCategory.set(c, [e])
+  }
+  const kept = new Set<string>()
+  for (const list of byCategory.values()) {
+    if (list.length <= MAX_ENTRIES) {
+      for (const e of list) kept.add(e.id)
+      continue
+    }
+    const newest = [...list].sort((a, b) => b.at - a.at)
+    let n = 0
+    for (const e of newest) {
+      if (n >= MAX_KEPT) break
+      if (guarded(e)) {
+        kept.add(e.id)
+        n++
+      }
+    }
+    for (const e of newest) {
+      if (n >= MAX_ENTRIES) break
+      if (!kept.has(e.id)) {
+        kept.add(e.id)
+        n++
+      }
+    }
+  }
+  return entries.filter((e) => kept.has(e.id))
+}
 
 type StatusEvent = {
   workspaceId: string | null
@@ -30,10 +96,13 @@ type StatusEvent = {
 const G = globalThis as unknown as Record<symbol, any>
 const TIMING = Symbol.for('activity-filter.timing')
 const RUNNING = Symbol.for('activity-filter.running')
-const timing: { settleMs: number; retryMs: number; retries: number } = (G[TIMING] ??= {
+const timing: { settleMs: number; retryMs: number; retries: number; runWaitMs: number; runTries: number } = (G[TIMING] ??= {
   settleMs: 1500,
   retryMs: 2500,
-  retries: 2
+  retries: 2,
+  // A terminal run's text reaches Orca's run history about 3 s after its last answer (measured).
+  runWaitMs: 2500,
+  runTries: 8
 })
 
 /** Tests set these to 0. */
@@ -88,6 +157,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return next
   }
   const inFlight = new Set<string>()
+  // A done that arrives while the same tab is still being read is handled once afterwards.
+  const again = new Map<string, StatusEvent>()
 
   async function load(): Promise<Entry[]> {
     const v = await orca.storage.get(FEED)
@@ -96,12 +167,51 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function save(entries: Entry[]): Promise<Entry[]> {
     // Plain JSON only: drop undefined fields, which storage refuses.
-    const kept: Entry[] = JSON.parse(JSON.stringify(entries.slice(0, MAX_ENTRIES)))
+    const kept: Entry[] = JSON.parse(JSON.stringify(trimEntries(entries)))
     await orca.storage.set(FEED, kept as any)
     orca.panels.post('feed.changed', { entries: kept })
     refresh()
     return kept
   }
+
+  const seenKey = (e: Pick<Entry, 'sessionId' | 'workspace' | 'chat'>) => e.sessionId ?? `${e.workspace}|${e.chat}`
+
+  async function loadSeen(): Promise<Map<string, string>> {
+    const v = await orca.storage.get(SEEN_KEY)
+    const pairs = Array.isArray(v) ? (v as unknown[]) : []
+    return new Map(pairs.filter((p): p is [string, string] => Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string'))
+  }
+
+  async function saveSeen(seen: Map<string, string>): Promise<void> {
+    await orca.storage.set(SEEN_KEY, [...seen].slice(-MAX_SEEN) as any)
+  }
+
+  // Entries kept before `seen` existed count as seen too (newest first: the first per chat wins).
+  void serial(async () => {
+    const seen = await loadSeen()
+    const before = seen.size
+    for (const e of await load()) if (e.fp && !seen.has(seenKey(e))) seen.set(seenKey(e), e.fp)
+    if (seen.size !== before) await saveSeen(seen)
+  }).catch((e: unknown) => orca.log(`seen list failed: ${String(e)}`))
+
+  // Names an entry kept without one, now that its workspace can be looked up.
+  void (async () => {
+    const names = new Map<string, Awaited<ReturnType<Reader>>>()
+    for (const e of await load()) {
+      if (e.workspace || e.chat || !e.sessionId) continue
+      const query = { paneKey: '', sessionId: e.sessionId, workspaceId: e.workspaceId, activeSince: Infinity }
+      names.set(e.id, await getReader()(query))
+    }
+    if (!names.size) return
+    await serial(async () =>
+      save(
+        (await load()).map((e) => {
+          const r = names.get(e.id)
+          return r ? { ...e, workspace: r.workspace ?? '', chat: r.chat ?? '' } : e
+        })
+      )
+    )
+  })().catch((e: unknown) => orca.log(`naming old entries failed: ${String(e)}`))
 
   async function state(): Promise<BoardState> {
     return { entries: await load(), filter: normalizeFilter(await orca.storage.get(FILTER_KEY)) }
@@ -116,6 +226,76 @@ export default function activate(orca: OrcaWorkerApi): void {
   function remove(ids: readonly string[]): Promise<Entry[]> {
     const drop = new Set(ids)
     return serial(async () => save((await load()).filter((e) => !drop.has(e.id))))
+  }
+
+  // Full answers are read on request and kept only in memory, for the last few opened.
+  const messages = new Map<string, MessageResult>()
+  async function messageOf(id: string): Promise<MessageResult> {
+    const hit = messages.get(id)
+    if (hit) return hit
+    const entry = (await load()).find((e) => e.id === id)
+    if (!entry) return { ok: false, error: '항목이 없습니다' }
+    if (entry.terminalId && entry.runId && entry.automationId) {
+      const r = await runOutput(entry)
+      if (r.ok) messages.set(id, r)
+      return r
+    }
+    if (!entry.sessionId || entry.terminalId) return { ok: false, error: '터미널 에이전트의 답은 전문을 가져올 수 없습니다' }
+    const started = Date.now()
+    const r = await getMessenger()({ sessionId: entry.sessionId, preview: entry.preview, at: entry.at, fp: entry.fp }).catch(
+      (e: unknown): MessageResult => ({ ok: false, error: String((e as Error)?.message ?? e) })
+    )
+    orca.log(`full answer ${entry.id}: ${r.ok ? `found (${r.text.length} chars${r.prompt ? ', with question' : ''})` : `not found (${r.error})`}, ${Date.now() - started} ms`)
+    if (r.ok) {
+      messages.set(id, r)
+      if (messages.size > 30) messages.delete(messages.keys().next().value!)
+    }
+    return r
+  }
+
+  /**
+   * The agent's last message once its run has ended, or null while the run goes on (an answer in the
+   * middle of a run) or when the output cannot be read.
+   */
+  async function finalRunText(runId: string, automationId: string): Promise<string | null> {
+    for (let i = 0; i < timing.runTries; i++) {
+      if (i) await sleep(timing.runWaitMs)
+      const runs = await getRuns()(automationId).catch(() => [] as Run[])
+      const r = runs.find((x) => x.id === runId)
+      if (!r) return null
+      if (isRunGoing(r)) continue
+      return lastAgentMessage(r.output)
+    }
+    return null
+  }
+
+  /** A scheduled terminal run's output, as Orca's run history kept it (its last screen or so). */
+  async function runOutput(entry: Entry): Promise<MessageResult> {
+    const runs = await getRuns()(entry.automationId).catch(() => [] as Run[])
+    const run = runs.find((r) => r.id === entry.runId)
+    if (!run) return { ok: false, error: '예약 작업의 실행 기록을 찾지 못했습니다' }
+    if (!run.output?.trim()) return { ok: false, error: '예약 작업의 실행 기록에 남은 내용이 없습니다' }
+    return { ok: true, text: cleanOutput(run.output), prompt: `예약 작업 「${run.title}」의 실행 기록 끝부분입니다`, at: run.startedAt }
+  }
+
+  /** Sends `body` to the entry's chat as an Orca reply to its answer. Neither is stored. */
+  async function replyTo(id: string, body: string): Promise<ReplyResult> {
+    const text = typeof body === 'string' ? body.trim() : ''
+    if (!text) return { ok: false, error: '보낼 말을 적어 주세요' }
+    if (text.length > 10_000) return { ok: false, error: '너무 깁니다 (1만 자까지)' }
+    const entry = (await load()).find((e) => e.id === id)
+    if (!entry) return { ok: false, error: '항목이 없습니다' }
+    if (!entry.sessionId || entry.terminalId) return { ok: false, error: '터미널 에이전트에는 여기서 답장할 수 없습니다' }
+    // Quote the full answer when it can be read, else the first line the feed kept.
+    const m = await messageOf(id)
+    const answer = m.ok ? m.text : entry.preview
+    const agent = await getAgentOf()(entry.sessionId).catch(() => undefined)
+    const r = await getReplier()({ sessionId: entry.sessionId, text: replyMessage(answer, agentLabelOf(agent), text) }).catch(
+      (e: unknown): ReplyResult => ({ ok: false, error: String((e as Error)?.message ?? e) })
+    )
+    orca.log(`reply to ${entry.id}: ${r.ok ? 'sent' : `not sent (${r.error})`}`)
+    if (r.ok) await markRead([id])
+    return r
   }
 
   async function openEntry(id: string): Promise<{ opened: boolean; error?: string }> {
@@ -170,7 +350,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!orca.host.has('statusBar.update')) return
     const f = s.filter
     const sum = filterSummary(f)
-    const unread = s.entries.filter((e) => !e.read && f[e.tag])
+    const unread = s.entries.filter((e) => !e.read && f[categoryOf(e)])
     const confirm = unread.filter((e) => e.tag === 'confirm').length
     const parts = [unread.length ? `안 읽음 ${unread.length}` : '꼬리표']
     if (sum.hidden.length) parts.push(`${sum.hidden.map((t) => TAG_LABEL[t]).join('·')} 숨김`)
@@ -210,11 +390,17 @@ export default function activate(orca: OrcaWorkerApi): void {
           refresh()
         },
         open: openEntry,
+        message: messageOf,
+        reply: replyTo,
         markRead: async (ids) => void (await markRead(ids)),
         remove: async (ids) => void (await remove(ids))
       },
       boardOptions.port
-    )
+    ).then(async (b) => {
+      // Other programs on this computer (the second-brain server) find the board here, with boardToken.
+      await orca.storage.set(PORT_KEY, Number(new URL(b.url).port))
+      return b
+    })
   })().catch((e: unknown) => {
     orca.log(`board server failed: ${String(e)}`)
     return null
@@ -243,20 +429,35 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function onDone(ev: StatusEvent): Promise<void> {
     const key = ev.paneKey
-    if (inFlight.has(key)) return
+    if (inFlight.has(key)) {
+      again.set(key, ev)
+      return
+    }
     inFlight.add(key)
     try {
       await sleep(timing.settleMs)
       const reader = getReader()
-      const query = { paneKey: ev.paneKey, sessionId: sessionIdFromPaneKey(ev.paneKey), terminalId: ev.terminalId }
+      const activeSince = ev.receivedAt - REPLAY_MS
+      const query = {
+        paneKey: ev.paneKey,
+        sessionId: sessionIdFromPaneKey(ev.paneKey),
+        terminalId: ev.terminalId,
+        workspaceId: ev.workspaceListId ?? ev.workspaceId ?? undefined,
+        activeSince
+      }
+      const isRepeat = (r: { activeAt?: number }) => !!r.activeAt && r.activeAt < activeSince
       let res = await reader(query).catch(() => ({ text: null }) as Awaited<ReturnType<typeof reader>>)
-      for (let i = 0; i < timing.retries && (!res.text || res.state === 'working'); i++) {
+      for (let i = 0; i < timing.retries && !isRepeat(res) && (!res.text || res.state === 'working'); i++) {
         await sleep(timing.retryMs)
         res = await reader(query).catch(() => res)
       }
+      if (res.activeAt && isRepeat(res)) {
+        orca.log(`skipped a repeated done: ${res.chat ?? ev.title ?? key}, last active ${new Date(res.activeAt).toISOString()}`)
+        return
+      }
       const text = res.text ?? ''
       const { tag, rest } = parseTag(text)
-      const fp = text ? fingerprint(text) : undefined
+      const textFp = text ? fingerprint(text) : undefined
       const sessionId = res.sessionId ?? query.sessionId
       const entry: Entry = {
         id: `${ev.receivedAt}-${Math.random().toString(36).slice(2, 8)}`,
@@ -269,28 +470,85 @@ export default function activate(orca: OrcaWorkerApi): void {
         sessionId,
         workspaceId: ev.workspaceListId ?? res.worktreeId ?? ev.workspaceId ?? undefined,
         terminalId: ev.terminalId,
-        fp,
+        fp: textFp,
         unreadable: text ? undefined : true
       }
-      const added = await serial(async () => {
+      // Answers from an Orca automation run go under 예약 and keep their own tag.
+      const runs = await getRuns()().catch((e: unknown) => {
+        orca.log(`automation runs unavailable: ${String(e)}`)
+        return [] as Run[]
+      })
+      const known = await load()
+      const run = runs.length ? matchRun(entry, runs, known) : undefined
+      if (run) {
+        entry.scheduled = true
+        entry.runId = run.runId
+        entry.automationId = run.automationId
+        entry.runTitle = runs.find((r) => r.id === run.runId)?.title ?? known.find((x) => x.runId === run.runId)?.runTitle
+        // Orca keeps only a summary of a terminal agent's answer: take the real one from the run.
+        let answer = text
+        if (entry.terminalId) {
+          const final = await finalRunText(run.runId, run.automationId)
+          if (final) {
+            answer = final
+            const t = parseTag(final)
+            entry.tag = t.tag
+            entry.preview = cut(t.rest)
+            entry.fp = fingerprint(final)
+            delete entry.unreadable
+          }
+        }
+        // A scheduled run with nothing to tell ends with NO_REPLY by the bots' rule: keep it out.
+        if (/^\s*NO_REPLY\s*$/i.test(answer)) {
+          orca.log(`scheduled run ended quietly (NO_REPLY): ${entry.runTitle ?? entry.chat}`)
+          return
+        }
+      }
+      // A 확인요청 or 보고 that another turn followed at once (a background task finishing starts one
+      // with no user message between) is not the last answer: keep it too.
+      const earlier = entry.scheduled ? [] : (res.earlier ?? [])
+      const extras: Entry[] = []
+      earlier.forEach((t, i) => {
+        const p = parseTag(t)
+        if (p.tag !== 'confirm' && p.tag !== 'report') return
+        const back = earlier.length - i
+        const { unreadable: _u, ...base } = entry
+        extras.unshift({ ...base, id: `${entry.id}-${back}`, tag: p.tag, preview: cut(p.rest), at: entry.at - back, fp: fingerprint(t) })
+      })
+      await serial(async () => {
         const entries = await load()
+        const seen = await loadSeen()
+        const k = seenKey(entry)
         const same = (e: Entry) =>
           (sessionId ? e.sessionId === sessionId : e.chat === entry.chat && e.workspace === entry.workspace)
-        // `done` can arrive more than once for one answer: keep the first.
-        if (fp && entries.some((e) => same(e) && e.fp === fp)) return false
-        await save([entry, ...entries])
+        // `done` can arrive more than once for one answer: keep the first. Nor bring back one that was
+        // deleted or pushed out of the list (`seen` holds each chat's last answer and each answer kept).
+        const fresh = (fp: string | undefined, last: boolean) =>
+          !fp ||
+          (!entries.some((e) => same(e) && e.fp === fp) &&
+            seen.get(`${k}#${fp}`) !== fp &&
+            !(last && seen.get(k) === fp))
+        const add = [entry, ...extras].filter((x) => fresh(x.fp, x === entry))
+        if (!add.length) return false
+        const mark = (key: string, fp: string) => {
+          seen.delete(key) // re-added last, so the oldest chats are dropped first
+          seen.set(key, fp)
+        }
+        if (entry.fp) mark(k, entry.fp)
+        for (const x of add) if (x.fp) mark(`${k}#${x.fp}`, x.fp)
+        if (entry.fp || add.some((x) => x.fp)) await saveSeen(seen)
+        await save([...add, ...entries])
         return true
       })
-      if (added && tag === 'confirm') {
-        const where = [entry.workspace, entry.chat].filter(Boolean).join(' · ')
-        await orca.host
-          .call('notifications.show', { title: `[확인요청] ${where || '채팅'}`, body: entry.preview })
-          .catch((e: unknown) => orca.log(`notification failed: ${String(e)}`))
-      }
     } catch (e) {
       orca.log(`read failed: ${String(e)}`)
     } finally {
       inFlight.delete(key)
+      const next = again.get(key)
+      if (next) {
+        again.delete(key)
+        await onDone(next)
+      }
     }
   }
 
@@ -314,4 +572,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('feed.clear', async () => serial(async () => ({ entries: await save([]) })))
 
   orca.panels.handle('feed.open', async ({ id }) => openEntry(id))
+
+  orca.panels.handle('feed.message', async ({ id }) => messageOf(id))
+
+  orca.panels.handle('feed.reply', async ({ id, text }) => replyTo(id, text))
 }

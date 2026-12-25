@@ -1,15 +1,25 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 
-/** confirm = [확인요청], report = [보고], ai = [AI], none = no tag (or the answer could not be read). */
-export type Tag = 'confirm' | 'report' | 'ai' | 'none'
+/**
+ * confirm = [확인요청], report = [보고], ai = [AI], none = no tag (or the answer could not be read).
+ * scheduled = 예약: not a tag an answer writes, but the filter group of answers from an Orca automation
+ * run. Such an entry keeps its own tag and has `scheduled: true`; see `categoryOf`.
+ */
+export type Tag = 'confirm' | 'scheduled' | 'report' | 'ai' | 'none'
 
-export const TAGS: readonly Tag[] = ['confirm', 'report', 'ai', 'none']
+export const TAGS: readonly Tag[] = ['confirm', 'scheduled', 'report', 'ai', 'none']
 
 export const TAG_LABEL: Record<Tag, string> = {
   confirm: '확인요청',
+  scheduled: '예약',
   report: '보고',
   ai: 'AI',
   none: '꼬리표 없음'
+}
+
+/** The filter group an entry is counted and shown under: 예약 for automation runs, else its tag. */
+export function categoryOf(e: Pick<Entry, 'tag' | 'scheduled'>): Tag {
+  return e.scheduled ? 'scheduled' : e.tag
 }
 
 /** One finished chat. Only the tag, a short first line, names and times are kept. */
@@ -32,11 +42,18 @@ export type Entry = {
   fp?: string
   /** True when the answer text could not be read at all. */
   unreadable?: boolean
+  /** True when the answer came from an Orca automation run (shown under 예약). */
+  scheduled?: boolean
+  /** The automation run and automation it came from, to read the run's output later. */
+  runId?: string
+  automationId?: string
+  /** The automation run's name, e.g. "월요일 정부지원사업 공고 조회 run 1". */
+  runTitle?: string
 }
 
 export type Filter = Record<Tag, boolean>
 
-export const DEFAULT_FILTER: Filter = { confirm: true, report: true, ai: false, none: true }
+export const DEFAULT_FILTER: Filter = { confirm: true, scheduled: true, report: true, ai: false, none: true }
 
 /** Fills tags a stored filter leaves out with their defaults. */
 export function normalizeFilter(f: unknown): Filter {
@@ -68,8 +85,15 @@ declare module 'orca' {
   interface PluginRequests {
     'feed.get': { output: { entries: Entry[] } }
     'feed.open': { input: { id: string }; output: { opened: boolean; error?: string } }
+    /** The full answer behind an entry and the question before it, read from the chat (not stored). */
+    'feed.message': {
+      input: { id: string }
+      output: { ok: true; text: string; prompt?: string; at?: number } | { ok: false; error: string }
+    }
     /** `ids`: only these (what the panel shows now); `id`: one; neither: every entry. */
     'feed.markRead': { input: { id?: string; ids?: string[] }; output: { entries: Entry[] } }
+    /** Sends `text` to the entry's chat as an Orca reply to its answer (quote header + text). */
+    'feed.reply': { input: { id: string; text: string }; output: { ok: true } | { ok: false; error: string } }
     'feed.clear': { output: { entries: Entry[] } }
     /** Removes the listed entries and keeps the rest. */
     'feed.remove': { input: { ids: string[] }; output: { entries: Entry[] } }
