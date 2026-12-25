@@ -7,14 +7,26 @@ import { runCli } from './reader'
 
 const EXCERPT_MAX = 500
 
-/** Orca's excerpt of a message: code fence lines dropped, leading Markdown marks removed, 500 characters. */
+/**
+ * Orca's excerpt of a message (native-chat-reply-quote.ts, as of PR #77632): code fence lines
+ * dropped; outside a fence, leading Markdown marks removed; inside one, lines kept as they are,
+ * indentation and #, >, -, *, + included; 500 characters.
+ */
 export function replyExcerpt(text: string): string {
-  const t = text
-    .split(/\r?\n/)
-    .filter((l) => !/^\s*(```|~~~)/.test(l))
-    .map((l) => l.replace(/^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+)/, ''))
-    .join('\n')
-    .trim()
+  let inFence = false
+  let firstInFence: boolean | undefined
+  const lines: string[] = []
+  for (const l of text.split(/\r?\n/)) {
+    if (/^\s*(```|~~~)/.test(l)) {
+      inFence = !inFence
+      continue
+    }
+    const kept = inFence ? l : l.replace(/^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+)/, '')
+    if (firstInFence === undefined && kept.trim()) firstInFence = inFence
+    lines.push(kept)
+  }
+  let t = lines.join('\n').replace(/^(\s*\n)+/, '').trimEnd()
+  if (!firstInFence) t = t.trimStart()
   const chars = Array.from(t)
   return chars.length <= EXCERPT_MAX ? t : `${chars.slice(0, EXCERPT_MAX - 1).join('').trimEnd()}…`
 }
@@ -37,7 +49,8 @@ const AGENT_LABEL: Record<string, string> = {
   opencode: 'OpenCode',
   opencode2: 'OpenCode',
   copilot: 'Copilot',
-  cursor: 'Cursor'
+  cursor: 'Cursor',
+  muse: 'Muse Code'
 }
 
 export function agentLabelOf(agent: string | undefined): string {

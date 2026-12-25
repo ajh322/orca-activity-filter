@@ -20,7 +20,7 @@ import {
 import {
   categoryOf,
   DEFAULT_FILTER,
-  FEED_KEY,
+  FEED_KEYS,
   FILTER_KEY,
   filterSummary,
   normalizeFilter,
@@ -36,10 +36,14 @@ import {
  * first render and stays current when the worker writes, so opening the panel waits for nothing
  * and never has to start the worker. Only the worker writes it.
  */
-const feed = atom<unknown>(FEED_KEY, [], { persist: 'storage' })
+const feed = FEED_KEYS.map((k) => atom<unknown>(k, [], { persist: 'storage' }))
 /** Kept in the plugin's storage, so the choice survives closing the panel and restarting Orca. */
 const filter = atom<Filter>(FILTER_KEY, DEFAULT_FILTER, { persist: 'storage' })
 const error = atom<string | null>(null)
+/** A newer version on GitHub, as the worker found it (worker.ts UPDATE_KEY). */
+type UpdateOffer = { current: string; latest: string; approval?: { message: string } }
+const updateOffer = atom<UpdateOffer | null>('update', null, { persist: 'storage' })
+const updating = atom<string | null>(null)
 
 const TONE: Record<Tag, 'warning' | 'accent' | 'neutral'> = {
   confirm: 'warning',
@@ -92,6 +96,47 @@ async function openBoard(): Promise<void> {
   set(error, r.opened ? null : `큰 창을 열지 못했습니다: ${r.error ?? ''}`)
 }
 
+async function runUpdate(approve: boolean): Promise<void> {
+  set(updating, approve ? '승인하고 업데이트하는 중…' : '업데이트하는 중…')
+  set(error, null)
+  try {
+    const r = (await plugin.request('update.run', { approve })) as { ok: boolean; error?: string; needsApproval?: boolean; version?: string }
+    if (r.ok) set(updating, r.version ? `${r.version}으로 업데이트했습니다. 곧 새 버전으로 다시 뜹니다` : '이미 최신입니다')
+    else {
+      set(updating, null)
+      if (!r.needsApproval) set(error, `업데이트하지 못했습니다: ${r.error ?? ''}`)
+    }
+  } catch (e) {
+    set(updating, null)
+    showError(e)
+  }
+}
+
+function renderUpdate(u: UpdateOffer | null, busy: string | null) {
+  if (busy) return <Callout tone="accent" icon="download">{busy}</Callout>
+  if (!u || !u.latest) return null
+  return (
+    <Stack gap="xs">
+      <Callout tone={u.approval ? 'warning' : 'accent'} icon={u.approval ? 'warning' : 'download'}>
+        {u.approval
+          ? `새 버전 ${u.latest}은 권한이 늘어 승인이 필요합니다. Orca가 알려 준 내용입니다.\n\n${u.approval.message}`
+          : `새 버전 ${u.latest}이 있습니다 (지금 ${u.current}).`}
+      </Callout>
+      <Row gap="xs">
+        {u.approval ? (
+          <Button size="xs" variant="solid" tone="warning" icon="check" onPress={() => runUpdate(true)}>
+            권한 승인하고 업데이트
+          </Button>
+        ) : (
+          <Button size="xs" variant="solid" icon="download" onPress={() => runUpdate(false)}>
+            업데이트
+          </Button>
+        )}
+      </Row>
+    </Stack>
+  )
+}
+
 function showError(e: unknown): void {
   set(error, String((e as Error)?.message ?? e))
 }
@@ -136,7 +181,8 @@ function renderRow(e: Entry) {
 }
 
 export default function Panel() {
-  const list = entriesOf(read(feed))
+  const ids = new Set<string>()
+  const list = feed.flatMap((a) => entriesOf(read(a))).filter((e) => !ids.has(e.id) && !!ids.add(e.id))
   const f = normalizeFilter(read(filter))
   const err = read(error)
   const counts: Record<Tag, number> = { confirm: 0, scheduled: 0, report: 0, ai: 0, none: 0 }
@@ -183,6 +229,7 @@ export default function Panel() {
             : `보는 중 ${shown.length}건 · ${sum.hidden.map((t) => TAG_LABEL[t]).join(', ')} ${hiddenCount}건 숨김`}
         </Text>
       </Stack>
+      {renderUpdate(read(updateOffer), read(updating))}
       {err ? (
         <Callout tone="danger" icon="error">
           {err}

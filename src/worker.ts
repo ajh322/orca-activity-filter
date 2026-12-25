@@ -4,15 +4,16 @@
 import { randomBytes } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { openAppWindow, PREFERRED_PORT, startBoard, type Board, type BoardState } from './board'
-import { categoryOf, FEED_KEY, FILTER_KEY, filterSummary, normalizeFilter, TAG_LABEL, type Entry } from './protocol'
+import { categoryOf, FEED_KEYS, FILTER_KEY, filterSummary, normalizeFilter, TAG_LABEL, type Entry } from './protocol'
 import { getMessenger, type MessageResult } from './message'
 import { getReader, type Reader } from './reader'
 import { agentLabelOf, getAgentOf, getReplier, replyMessage, type ReplyResult } from './reply'
+import { followRemote, parseRemote, remoteCall, type Remote } from './remote'
 import { getRevealer } from './reveal'
+import { getUpdater, type UpdateInfo } from './update'
 import { cleanOutput, getRuns, isRunGoing, lastAgentMessage, matchRun, type Run } from './schedule'
 import { cut, fingerprint, parseTag, sessionIdFromPaneKey } from './tags'
 
-const FEED = FEED_KEY
 const PORT_KEY = 'boardPort'
 const TOKEN_KEY = 'boardToken'
 /** The last answer's fingerprint per chat. Outlives the entry, so a deleted answer stays deleted. */
@@ -22,18 +23,31 @@ const MAX_SEEN = 2000
  *  than the chat's last activity is a repeat, not a new answer. */
 const REPLAY_MS = 10 * 60_000
 const STATUS_ID = 'summary'
+/** The setting that points this computer at another computer's board (remote.ts). */
+export const REMOTE_SETTING = 'remoteBoard'
+/** A newer version on GitHub, for the panel's 업데이트 button (update.ts); absent when up to date. */
+export const UPDATE_KEY = 'update'
+const UPDATE_FIRST_MS = 30_000
+const UPDATE_EVERY_MS = 12 * 60 * 60_000
+type StoredUpdate = UpdateInfo & { approval?: { fingerprint: string; message: string } }
 /** Newest answers kept in each category (categoryOf), read or not. */
 export const MAX_ENTRIES = 200
 /** Unread 확인요청 and 보고, and each scheduled run's latest answer, stay this long even past MAX_ENTRIES. */
 export const KEEP_UNREAD_MS = 14 * 24 * 60 * 60_000
 /** Hard ceiling per category, kept ones included. */
 export const MAX_KEPT = 300
+/** AI, 보고 and untagged answers go after this; 확인요청 and 예약 stay by the counts above. */
+export const EXPIRE_MS = 7 * 24 * 60 * 60_000
+/** Orca refuses a stored value over 256 KiB (262144 bytes), so the feed is split over FEED_KEYS in
+ *  pieces of at most CHUNK_BYTES; the whole store must stay under 5 MiB as indented JSON. */
+export const CHUNK_BYTES = 230_000
+export const MAX_FEED_BYTES = 1_600_000
 
 /**
- * Which entries to keep, in their original order. Each category (확인요청, 예약, 보고, AI, 꼬리표 없음)
- * has its own room, so one never pushes out another: a flood of unread 보고 cannot drop a 확인요청.
- * In a category, unread 확인요청/보고 and each scheduled run's latest unread answer stay for
- * KEEP_UNREAD_MS (up to MAX_KEPT); the newest others fill up to MAX_ENTRIES.
+ * Which entries to keep, in their original order. AI, 보고 and untagged answers stay EXPIRE_MS.
+ * 확인요청 and 예약 each have their own room, so one never pushes out another: unread 확인요청 and
+ * each scheduled run's latest unread answer stay for KEEP_UNREAD_MS (up to MAX_KEPT), and the newest
+ * others fill up to MAX_ENTRIES. Past MAX_FEED_BYTES the least needed go first (see fitBytes).
  */
 export function trimEntries(entries: readonly Entry[], now = Date.now()): Entry[] {
   const runLatest = new Set<string>()
@@ -54,7 +68,11 @@ export function trimEntries(entries: readonly Entry[], now = Date.now()): Entry[
     else byCategory.set(c, [e])
   }
   const kept = new Set<string>()
-  for (const list of byCategory.values()) {
+  for (const [c, list] of byCategory) {
+    if (c === 'report' || c === 'ai' || c === 'none') {
+      for (const e of list) if (now - e.at <= EXPIRE_MS) kept.add(e.id)
+      continue
+    }
     if (list.length <= MAX_ENTRIES) {
       for (const e of list) kept.add(e.id)
       continue
@@ -76,7 +94,60 @@ export function trimEntries(entries: readonly Entry[], now = Date.now()): Entry[
       }
     }
   }
-  return entries.filter((e) => kept.has(e.id))
+  return fitBytes(entries.filter((e) => kept.has(e.id)))
+}
+
+/** UTF-8 size of a value as JSON, the way storage measures it. */
+export function bytesOf(v: unknown): number {
+  const s = JSON.stringify(v) ?? ''
+  let n = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    if (c < 0x80) n += 1
+    else if (c < 0x800) n += 2
+    else if (c >= 0xd800 && c < 0xdc00) {
+      n += 4
+      i++
+    } else n += 3
+  }
+  return n
+}
+
+/** Over MAX_FEED_BYTES, the least needed go first: AI and untagged, then read 보고, other read ones,
+ *  unread 보고, and unread 확인요청 and scheduled answers last; the oldest first within each. */
+function fitBytes(entries: Entry[]): Entry[] {
+  let bytes = bytesOf(entries)
+  if (bytes <= MAX_FEED_BYTES) return entries
+  const worth = (e: Entry) => {
+    const c = categoryOf(e)
+    if (c === 'ai' || c === 'none') return 0
+    if (e.read) return c === 'report' ? 1 : 2
+    return c === 'report' ? 3 : 4
+  }
+  const drop = new Set<string>()
+  for (const e of [...entries].sort((a, b) => worth(a) - worth(b) || a.at - b.at)) {
+    if (bytes <= MAX_FEED_BYTES) break
+    drop.add(e.id)
+    bytes -= bytesOf(e) + 1
+  }
+  return entries.filter((e) => !drop.has(e.id))
+}
+
+/** Splits the feed, newest first, into pieces of at most CHUNK_BYTES, one per FEED_KEYS key. */
+export function chunkEntries(entries: readonly Entry[]): Entry[][] {
+  const pieces: Entry[][] = [[]]
+  let bytes = 2
+  for (const e of entries) {
+    const b = bytesOf(e) + 1
+    if (bytes + b > CHUNK_BYTES && pieces[pieces.length - 1].length) {
+      if (pieces.length >= FEED_KEYS.length) break
+      pieces.push([])
+      bytes = 2
+    }
+    pieces[pieces.length - 1].push(e)
+    bytes += b
+  }
+  return pieces
 }
 
 type StatusEvent = {
@@ -96,16 +167,27 @@ type StatusEvent = {
 const G = globalThis as unknown as Record<symbol, any>
 const TIMING = Symbol.for('activity-filter.timing')
 const RUNNING = Symbol.for('activity-filter.running')
-const timing: { settleMs: number; retryMs: number; retries: number; runWaitMs: number; runTries: number } = (G[TIMING] ??= {
+const timing: {
+  settleMs: number
+  retryMs: number
+  retries: number
+  runWaitMs: number
+  updateFirstMs?: number
+  runTries: number
+  /** The clock retention measures age by; tests fix it. */
+  now?: () => number
+} = (G[TIMING] ??= {
   settleMs: 1500,
   retryMs: 2500,
   retries: 2,
   // A terminal run's text reaches Orca's run history about 3 s after its last answer (measured).
   runWaitMs: 2500,
-  runTries: 8
+  runTries: 8,
+  /** The first look for a newer version, after the worker starts. */
+  updateFirstMs: UPDATE_FIRST_MS
 })
 
-/** Tests set these to 0. */
+/** Tests set these to 0, and fix the clock. */
 export function setTiming(t: Partial<typeof timing>): void {
   Object.assign(timing, t)
 }
@@ -131,7 +213,14 @@ export async function boardUrl(): Promise<string | undefined> {
   return (await b)?.url
 }
 
+/** The stream from another computer's board, closed when the worker stops or restarts. */
+const REMOTE_LIVE = Symbol.for('activity-filter.remoteLink')
+const UPDATE_TIMER = Symbol.for('activity-filter.updateTimer')
+
 export async function deactivate(): Promise<void> {
+  clearTimeout(G[UPDATE_TIMER])
+  ;(G[REMOTE_LIVE] as { close(): void } | undefined)?.close()
+  G[REMOTE_LIVE] = undefined
   const b: Promise<Board | null> | undefined = G[BOARD_LIVE]
   G[BOARD_LIVE] = undefined
   await (await b?.catch(() => null))?.close()
@@ -161,17 +250,118 @@ export default function activate(orca: OrcaWorkerApi): void {
   const again = new Map<string, StatusEvent>()
 
   async function load(): Promise<Entry[]> {
-    const v = await orca.storage.get(FEED)
-    return Array.isArray(v) ? (v as unknown[]).filter(isEntry) : []
+    const ids = new Set<string>()
+    const out: Entry[] = []
+    for (const k of FEED_KEYS) {
+      const v = await orca.storage.get(k)
+      if (!Array.isArray(v)) continue
+      for (const e of v as unknown[]) {
+        if (!isEntry(e) || ids.has(e.id)) continue
+        ids.add(e.id)
+        out.push(e)
+      }
+    }
+    return out
   }
+
+  /** What each feed key holds now, so a save writes only the pieces that changed. */
+  const written = new Map<string, string>()
 
   async function save(entries: Entry[]): Promise<Entry[]> {
     // Plain JSON only: drop undefined fields, which storage refuses.
-    const kept: Entry[] = JSON.parse(JSON.stringify(trimEntries(entries)))
-    await orca.storage.set(FEED, kept as any)
+    return writeFeed(JSON.parse(JSON.stringify(trimEntries(entries, timing.now ? timing.now() : Date.now()))))
+  }
+
+  async function writeFeed(kept: Entry[]): Promise<Entry[]> {
+    const pieces = chunkEntries(kept)
+    for (let i = 0; i < FEED_KEYS.length; i++) {
+      const k = FEED_KEYS[i]
+      const piece = pieces[i] ?? []
+      const text = JSON.stringify(piece)
+      if (written.get(k) === text) continue
+      if (!written.has(k) && !piece.length && (await orca.storage.get(k)) === null) {
+        written.set(k, text)
+        continue
+      }
+      await orca.storage.set(k, piece as any)
+      written.set(k, text)
+    }
     orca.panels.post('feed.changed', { entries: kept })
     refresh()
     return kept
+  }
+
+  // ── Another computer's board (the 「사무실 보드 주소」 setting) ──────────────────────────────
+  // Its list is copied into this plugin's storage as it changes, so the panel, the status bar and
+  // the big window work as usual; what is done here (read, delete, reply, filter) is sent there.
+  let remote: Remote | null = null
+  let link: { close(): void } | undefined
+  let linkUp = false
+  let linkError: string | undefined
+  /** The filter both sides last agreed on, as JSON: a change that matches it is not sent back. */
+  let agreedFilter: string | undefined
+
+  async function readRemoteSetting(): Promise<Remote | null> {
+    try {
+      return parseRemote(await orca.settings.get(REMOTE_SETTING))
+    } catch {
+      return null
+    }
+  }
+
+  function mirror(s: BoardState): Promise<Entry[]> {
+    return serial(async () => {
+      const kept: Entry[] = JSON.parse(JSON.stringify((s.entries as unknown[]).filter(isEntry)))
+      const f = normalizeFilter(s.filter)
+      agreedFilter = JSON.stringify(f)
+      if (JSON.stringify(normalizeFilter(await orca.storage.get(FILTER_KEY))) !== agreedFilter) await orca.storage.set(FILTER_KEY, f as any)
+      return writeFeed(kept)
+    })
+  }
+
+  /** The remote list now, copied here; for answers that the panel waits on. */
+  async function pull(r: Remote): Promise<Entry[]> {
+    return mirror(await remoteCall(r, '/api/state'))
+  }
+
+  function connect(r: Remote | null): void {
+    link?.close()
+    ;(G[REMOTE_LIVE] as { close(): void } | undefined)?.close()
+    link = G[REMOTE_LIVE] = undefined
+    linkUp = false
+    linkError = undefined
+    agreedFilter = undefined
+    remote = r
+    if (!r) return refresh()
+    orca.log(`following the board at ${r.origin}`)
+    link = G[REMOTE_LIVE] = followRemote(r, {
+      onState: (s) => void mirror(s).catch((e: unknown) => orca.log(`copying the remote list failed: ${String(e)}`)),
+      onConnected: (up, error) => {
+        if (remote !== r) return
+        if (up !== linkUp) orca.log(up ? `connected to ${r.origin}` : `lost ${r.origin}: ${error}`)
+        linkUp = up
+        linkError = up ? undefined : error
+        refresh()
+      }
+    })
+  }
+
+  async function forward(path: string, body: unknown): Promise<Entry[]> {
+    const r = remote!
+    await remoteCall(r, path, body)
+    return pull(r)
+  }
+
+  const ready: Promise<void> = readRemoteSetting().then(connect)
+  try {
+    orca.settings.onDidChange(({ key }) => {
+      if (key !== REMOTE_SETTING) return
+      void readRemoteSetting().then((r) => {
+        if (r?.url !== remote?.url) connect(r)
+      })
+    })
+  } catch {
+    // no settings:own: this computer keeps its own list
   }
 
   const seenKey = (e: Pick<Entry, 'sessionId' | 'workspace' | 'chat'>) => e.sessionId ?? `${e.workspace}|${e.chat}`
@@ -188,6 +378,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Entries kept before `seen` existed count as seen too (newest first: the first per chat wins).
   void serial(async () => {
+    await ready
+    if (remote) return
     const seen = await loadSeen()
     const before = seen.size
     for (const e of await load()) if (e.fp && !seen.has(seenKey(e))) seen.set(seenKey(e), e.fp)
@@ -196,6 +388,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Names an entry kept without one, now that its workspace can be looked up.
   void (async () => {
+    await ready
+    if (remote) return
     const names = new Map<string, Awaited<ReturnType<Reader>>>()
     for (const e of await load()) {
       if (e.workspace || e.chat || !e.sessionId) continue
@@ -219,11 +413,13 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** `ids` undefined marks every entry. */
   function markRead(ids?: readonly string[]): Promise<Entry[]> {
+    if (remote) return forward('/api/read', ids ? { ids } : {})
     const only = ids ? new Set(ids) : null
     return serial(async () => save((await load()).map((e) => (!only || only.has(e.id) ? { ...e, read: true } : e))))
   }
 
   function remove(ids: readonly string[]): Promise<Entry[]> {
+    if (remote) return forward('/api/remove', { ids })
     const drop = new Set(ids)
     return serial(async () => save((await load()).filter((e) => !drop.has(e.id))))
   }
@@ -233,6 +429,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function messageOf(id: string): Promise<MessageResult> {
     const hit = messages.get(id)
     if (hit) return hit
+    if (remote) {
+      const r: MessageResult = await remoteCall(remote, `/api/message?id=${encodeURIComponent(id)}`).catch(
+        (e: unknown): MessageResult => ({ ok: false, error: String((e as Error)?.message ?? e) })
+      )
+      if (r.ok) messages.set(id, r)
+      return r
+    }
     const entry = (await load()).find((e) => e.id === id)
     if (!entry) return { ok: false, error: '항목이 없습니다' }
     if (entry.terminalId && entry.runId && entry.automationId) {
@@ -283,6 +486,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     const text = typeof body === 'string' ? body.trim() : ''
     if (!text) return { ok: false, error: '보낼 말을 적어 주세요' }
     if (text.length > 10_000) return { ok: false, error: '너무 깁니다 (1만 자까지)' }
+    if (remote) {
+      const r = remote
+      const res: ReplyResult = await remoteCall(r, '/api/reply', { id, text }).catch(
+        (e: unknown): ReplyResult => ({ ok: false, error: String((e as Error)?.message ?? e) })
+      )
+      if (res.ok) await pull(r).catch(() => undefined)
+      return res
+    }
     const entry = (await load()).find((e) => e.id === id)
     if (!entry) return { ok: false, error: '항목이 없습니다' }
     if (!entry.sessionId || entry.terminalId) return { ok: false, error: '터미널 에이전트에는 여기서 답장할 수 없습니다' }
@@ -301,6 +512,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function openEntry(id: string): Promise<{ opened: boolean; error?: string }> {
     const entry = (await load()).find((e) => e.id === id)
     if (!entry) return { opened: false, error: '항목이 없습니다' }
+    if (remote) return openRemote(remote, entry)
     await markRead([id])
     // A chat: show its workspace (documented), then make its own tab the active one there.
     if (entry.sessionId && !entry.terminalId) {
@@ -330,6 +542,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  /**
+   * A chat of the other computer: shown on this one when its Orca can find it, else the other
+   * computer opens it (and marks it read) as its own board would.
+   */
+  async function openRemote(r: Remote, entry: Entry): Promise<{ opened: boolean; error?: string }> {
+    if (entry.sessionId && !entry.terminalId) {
+      const here = await getRevealer()(entry.sessionId).catch((e: unknown) => ({ ok: false as const, error: String(e) }))
+      if (here.ok) {
+        await markRead([entry.id]).catch(() => undefined)
+        return { opened: true }
+      }
+    }
+    try {
+      const res = await remoteCall(r, '/api/open', { id: entry.id })
+      await pull(r).catch(() => undefined)
+      return res
+    } catch (e) {
+      return { opened: false, error: String((e as Error)?.message ?? e) }
+    }
+  }
+
   // The status bar says at a glance what is unread and which tags the filter hides; open board
   // windows get the same state. Changes within 50 ms are sent once.
   let refreshTimer: ReturnType<typeof setTimeout> | undefined
@@ -354,15 +587,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     const confirm = unread.filter((e) => e.tag === 'confirm').length
     const parts = [unread.length ? `안 읽음 ${unread.length}` : '꼬리표']
     if (sum.hidden.length) parts.push(`${sum.hidden.map((t) => TAG_LABEL[t]).join('·')} 숨김`)
+    const away = !!remote && !linkUp
+    if (away) parts.push('사무실 연결 끊김')
+    const upd = (await orca.storage.get(UPDATE_KEY).catch(() => null)) as StoredUpdate | null
+    if (upd?.latest) parts.push('새 버전')
     await orca.host
       .call('statusBar.update', {
         id: STATUS_ID,
         text: parts.join(' · '),
-        icon: confirm ? 'bell' : 'filter',
-        tone: confirm ? 'warning' : 'neutral',
+        icon: away ? 'warning' : confirm ? 'bell' : 'filter',
+        tone: confirm || away ? 'warning' : 'neutral',
         tooltip:
           `활동 꼬리표 — ${sum.text}` +
           (confirm ? ` · 확인요청 ${confirm}건 안 읽음` : '') +
+          (upd?.latest ? `\n새 버전 ${upd.latest}이 있습니다. 패널의 「업데이트」를 누르세요` : '') +
+          (remote ? `\n사무실 보드(${remote.origin}) ${linkUp ? '연결됨' : `연결 안 됨${linkError ? `: ${linkError}` : ''}`}` : '') +
           '\n누르면 큰 창으로 엽니다'
       })
       .catch((e: unknown) => orca.log(`status bar update failed: ${String(e)}`))
@@ -407,6 +646,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   }))
 
   async function openBoard(): Promise<{ opened: boolean; url?: string; error?: string }> {
+    await ready
+    if (remote) {
+      try {
+        boardOptions.launch(remote.url)
+        return { opened: true, url: remote.url }
+      } catch (e) {
+        return { opened: false, url: remote.url, error: String((e as Error)?.message ?? e) }
+      }
+    }
     const b = await board
     if (!b) return { opened: false, error: '큰 창용 서버를 시작하지 못했습니다' }
     try {
@@ -418,7 +666,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   orca.storage.onDidChange(({ key }) => {
-    if (key === FEED || key === FILTER_KEY) refresh()
+    if (FEED_KEYS.includes(key) || key === FILTER_KEY || key === UPDATE_KEY) refresh()
+    if (key === FILTER_KEY && remote && agreedFilter !== undefined) {
+      const r = remote
+      void orca.storage.get(FILTER_KEY).then(async (v) => {
+        const f = normalizeFilter(v)
+        if (JSON.stringify(f) === agreedFilter || remote !== r) return
+        agreedFilter = JSON.stringify(f)
+        await remoteCall(r, '/api/filter', { filter: f })
+      }).catch((e: unknown) => orca.log(`sending the filter failed: ${String(e)}`))
+    }
   })
   orca.commands.register('board.open', async () => {
     const r = await openBoard()
@@ -427,7 +684,51 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('board.open', () => openBoard())
   refresh()
 
+  // ── Updating from the panel (update.ts) ─────────────────────────────────────────────────────
+  async function checkUpdate(): Promise<void> {
+    const info = await getUpdater().check()
+    const was = (await orca.storage.get(UPDATE_KEY)) as StoredUpdate | null
+    if (!info) {
+      if (was) await orca.storage.delete(UPDATE_KEY)
+      return
+    }
+    // A pending approval stays while the same version is on offer.
+    const next: StoredUpdate = was?.latest === info.latest && was.approval ? { ...info, approval: was.approval } : info
+    if (JSON.stringify(next) !== JSON.stringify(was)) await orca.storage.set(UPDATE_KEY, next as any)
+  }
+
+  function scheduleUpdateCheck(ms: number): void {
+    clearTimeout(G[UPDATE_TIMER])
+    const t = (G[UPDATE_TIMER] = setTimeout(() => {
+      void checkUpdate()
+        .catch((e: unknown) => orca.log(`update check failed: ${String(e)}`))
+        .finally(() => scheduleUpdateCheck(UPDATE_EVERY_MS))
+    }, ms))
+    ;(t as unknown as { unref?: () => void }).unref?.()
+  }
+  scheduleUpdateCheck(timing.updateFirstMs ?? UPDATE_FIRST_MS)
+
+  /** `approve`: the person pressed the button that approves the access Orca listed. */
+  orca.panels.handle('update.run', async (input) => {
+    const approve = !!(input as { approve?: boolean } | undefined)?.approve
+    await checkUpdate().catch((e: unknown) => orca.log(`update check failed: ${String(e)}`))
+    const info = (await orca.storage.get(UPDATE_KEY)) as StoredUpdate | null
+    if (!info) return { ok: true, upToDate: true }
+    if (approve && !info.approval) return { ok: false, error: '승인할 내용이 없습니다. 「업데이트」를 다시 눌러 주세요' }
+    const r = await getUpdater().run(info.key, approve ? info.approval!.fingerprint : undefined)
+    orca.log(`update ${info.current} to ${info.latest}${approve ? ' (approved)' : ''}: ${r.ok ? 'done' : r.error}`)
+    if (r.ok) {
+      await orca.storage.delete(UPDATE_KEY)
+      return { ok: true, version: info.latest }
+    }
+    if (r.approval) await orca.storage.set(UPDATE_KEY, { ...info, approval: r.approval } as any)
+    return { ok: false, error: r.error, needsApproval: !!r.approval }
+  })
+
   async function onDone(ev: StatusEvent): Promise<void> {
+    await ready
+    // This computer shows the other one's list: its own chats are not collected meanwhile.
+    if (remote) return
     const key = ev.paneKey
     if (inFlight.has(key)) {
       again.set(key, ev)
@@ -569,7 +870,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('feed.remove', async ({ ids }) => ({ entries: await remove(Array.isArray(ids) ? ids : []) }))
 
-  orca.panels.handle('feed.clear', async () => serial(async () => ({ entries: await save([]) })))
+  orca.panels.handle('feed.clear', async () =>
+    remote ? { entries: await remove((await load()).map((e) => e.id)) } : serial(async () => ({ entries: await save([]) }))
+  )
 
   orca.panels.handle('feed.open', async ({ id }) => openEntry(id))
 

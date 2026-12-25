@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "activity-filter",
   "name": "활동 꼬리표 필터",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "끝난 채팅의 마지막 답 첫 줄 꼬리표([확인요청]/[보고]/[AI])로 완료 알림을 걸러 보는 패널과 큰 창.",
   "engines": {
     "orca": ">=1.4.259"
@@ -39,6 +39,16 @@
         "tooltip": "활동 꼬리표 — 누르면 큰 창으로 엽니다",
         "command": "board.open"
       }
+    ],
+    "settings": [
+      {
+        "key": "remoteBoard",
+        "title": "사무실 보드 주소",
+        "type": "string",
+        "default": "",
+        "maxLength": 500,
+        "description": "채팅이 다른 컴퓨터(사무실 PC)에서 돌 때, 그 컴퓨터 꼬리표 큰 창의 테일스케일 주소를 토큰(?t=…)까지 붙여 넣습니다. 넣으면 이 컴퓨터의 패널·상태 표시줄·큰 창이 그 목록을 보여 줍니다. 비워 두면 이 컴퓨터의 채팅만 모읍니다."
+      }
     ]
   },
   "capabilities": [
@@ -50,6 +60,9 @@
     },
     {
       "kind": "workspace:write"
+    },
+    {
+      "kind": "settings:own"
     }
   ]
 }

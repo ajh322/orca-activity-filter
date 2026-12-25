@@ -65,6 +65,8 @@ export function normalizeFilter(f: unknown): Filter {
 
 /** Storage keys shared by the worker, the panel (persisted atoms) and the board window. */
 export const FEED_KEY = 'feed'
+/** Orca stores at most 256 KiB per key, so the feed is split over these keys, newest first. */
+export const FEED_KEYS: readonly string[] = [FEED_KEY, ...Array.from({ length: 7 }, (_, i) => `${FEED_KEY}.${i + 2}`)]
 export const FILTER_KEY = 'filter'
 
 /** One line saying what the filter shows and hides, for the panel, the board and the status bar. */

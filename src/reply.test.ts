@@ -27,3 +27,10 @@ test('agent names read the way Orca labels them', () => {
   assert.equal(agentLabelOf('newbot'), 'Newbot')
   assert.equal(agentLabelOf(undefined), 'Agent')
 })
+
+test('inside a code fence the excerpt keeps lines as they are, as Orca does since PR #77632', () => {
+  const text = '```\n  # 주석\n- 목록 아님\n> 인용 아님\n```\n## 제목\n- 항목'
+  assert.equal(replyExcerpt(text), '  # 주석\n- 목록 아님\n> 인용 아님\n제목\n항목')
+  assert.equal(replyExcerpt('\n\n  ## 바깥\n'), '바깥')
+  assert.equal(agentLabelOf('muse'), 'Muse Code')
+})

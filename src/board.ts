@@ -1,6 +1,8 @@
 // The feed in its own window: a small HTTP server on 127.0.0.1 that only this computer can reach,
 // opened in an Edge (or Chrome) app window with no tabs or address bar. Every request needs the
 // token in the URL, so other local pages cannot read the feed. The page itself is src/board-page.ts.
+// To open it from another of the owner's computers, Tailscale Serve can pass tailnet requests on to
+// 127.0.0.1 (README): the server still listens only here, and those requests carry a tailnet name.
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -44,9 +46,8 @@ export async function startBoard(token: string, actions: BoardActions, port = PR
 
   async function handle(req: any, res: any): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    // Only this computer, under its own address (stops DNS-rebinding pages), with the token.
-    const host = String(req.headers.host ?? '')
-    if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) return send(res, 403, { error: 'host' })
+    // Only under this computer's own or tailnet names (stops DNS-rebinding pages), with the token.
+    if (!allowedHost(String(req.headers.host ?? ''))) return send(res, 403, { error: 'host' })
     if (url.searchParams.get('t') !== token) return send(res, 403, { error: 'token' })
 
     if (req.method === 'GET' && url.pathname === '/') {
@@ -96,6 +97,20 @@ export async function startBoard(token: string, actions: BoardActions, port = PR
       return new Promise((r) => server.close(() => r()))
     }
   }
+}
+
+/**
+ * Host names the board answers to: this computer's loopback, and the names Tailscale gives it
+ * (a 100.64.0.0/10 address, `*.ts.net`, or this computer's bare name), which only reach it
+ * through Tailscale Serve, as the server listens on 127.0.0.1 alone.
+ */
+export function allowedHost(host: string, machine = process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? ''): boolean {
+  const name = host.replace(/:\d+$/, '').toLowerCase()
+  if (name === '127.0.0.1' || name === 'localhost') return true
+  const ip = /^100\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(name)
+  if (ip) return Number(ip[1]) >= 64 && Number(ip[1]) <= 127
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$/.test(name)) return true
+  return !!machine && name === machine.toLowerCase()
 }
 
 function listen(server: any, port: number): Promise<number> {

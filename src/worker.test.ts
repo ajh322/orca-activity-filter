@@ -5,16 +5,21 @@ import { retrying, setReader, shared, type ReadResult } from './reader'
 import { setMessenger, type MessageQuery } from './message'
 import { setRevealer } from './reveal'
 import { setReplier, type ReplyQuery } from './reply'
-import { MAX_ENTRIES, MAX_KEPT, trimEntries } from './worker'
+import { compareVersions, manifestUrlOf, setUpdater } from './update'
+import { bytesOf, chunkEntries, CHUNK_BYTES, EXPIRE_MS, MAX_ENTRIES, MAX_FEED_BYTES, MAX_KEPT, trimEntries } from './worker'
+import { FEED_KEYS } from './protocol'
 import { cleanOutput, isRunGoing, lastAgentMessage, matchRun, parseRuns, setRuns, type Run } from './schedule'
 import type { Entry } from './protocol'
 
-main.setTiming({ settleMs: 0, retryMs: 0, retries: 1 })
+// The answers here are dated a few seconds after 1970: retention measures their age from then.
+main.setTiming({ settleMs: 0, retryMs: 0, retries: 1, now: () => 60 * 60_000 })
 const launched: string[] = []
 main.setBoardOptions({ port: 0, launch: (url) => void launched.push(url) })
 setRevealer(async () => ({ ok: false, error: 'test' }))
 // No test reads Orca's real automation history.
 setRuns(async () => [])
+// Nor looks for a newer version on GitHub, unless it says so.
+setUpdater({ check: async () => null, run: async () => ({ ok: false, error: 'test' }) })
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 const SID = '1d3ec71d-7d01-4456-9b2b-c8cef0d5bead'
@@ -31,7 +36,7 @@ function reply(text: string | null): ReadResult {
 test('tags a confirm answer, stores only a short preview, keeps it once, and shows no notification of its own', async () => {
   const long = '[확인요청] ' + '가'.repeat(300) + '\n\n둘째 줄 비밀값 sk-123'
   setReader(async () => reply(long))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', done(10))
   await main.whenIdle()
@@ -53,7 +58,7 @@ test('report, AI and untagged answers are tagged in order', async () => {
   const texts = ['[보고] 끝났습니다', '[AI] 팀장께 회신했습니다', '그냥 답', null]
   let i = 0
   setReader(async () => reply(texts[i++] ?? null))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   for (let n = 0; n < 4; n++) {
     await worker.emit('agent.status.changed', done(n))
@@ -67,10 +72,10 @@ test('report, AI and untagged answers are tagged in order', async () => {
   setReader(null)
 })
 
-test('ignores working, keeps at most 200 per category, opens the workspace and marks read', async () => {
+test('ignores working, keeps every answer of the last 7 days, opens the workspace and marks read', async () => {
   let n = 0
   setReader(async () => reply(`답 ${n++}`))
-  const host = mockHost({ results: { 'workspace.open': { opened: true } }, capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ results: { 'workspace.open': { opened: true } }, capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', { ...done(0), state: 'working' })
   await main.whenIdle()
@@ -80,7 +85,7 @@ test('ignores working, keeps at most 200 per category, opens the workspace and m
     await main.whenIdle()
   }
   const { entries } = await worker.request('feed.get')
-  assert.equal(entries.length, MAX_ENTRIES)
+  assert.equal(entries.length, MAX_ENTRIES + 5)
   const r = await worker.request('feed.open', { id: entries[0].id })
   assert.equal(r.opened, true)
   assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'repo::C:/ws' }])
@@ -94,7 +99,7 @@ test('ignores working, keeps at most 200 per category, opens the workspace and m
 
 test('board window: token-guarded page and API, shared filter, status bar summary', async () => {
   setReader(async () => reply('[확인요청] 시안 골라 주세요'))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', done(1))
   await main.whenIdle()
@@ -148,7 +153,7 @@ test('board window: token-guarded page and API, shared filter, status bar summar
 test('mark read and remove touch only the ids given', async () => {
   let n = 0
   setReader(async () => reply(`[보고] 답 ${n++}`))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   for (let k = 0; k < 3; k++) {
     await worker.emit('agent.status.changed', done(k))
@@ -168,7 +173,7 @@ test('opening a chat shows its workspace and reveals its own tab', async () => {
   const revealed: string[] = []
   let works = true
   setRevealer(async (sid) => (revealed.push(sid), works ? { ok: true } : { ok: false, error: 'gone' }))
-  const host = mockHost({ results: { 'workspace.open': { opened: true } }, capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ results: { 'workspace.open': { opened: true } }, capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', done(1))
   await main.whenIdle()
@@ -189,7 +194,7 @@ test('the board reads a full answer on request, from the chat, without storing i
   setReader(async () => reply(answer))
   const asked: MessageQuery[] = []
   setMessenger(async (q) => (asked.push(q), { ok: true, text: answer, prompt: '해 줘' }))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', done(5))
   await main.whenIdle()
@@ -218,7 +223,7 @@ test('the board sends a reply to an answer, quoted the way the Orca reply is', a
   setMessenger(async () => ({ ok: true, text: answer, prompt: '해 줘' }))
   const sent: ReplyQuery[] = []
   setReplier(async (q) => (sent.push(q), { ok: true }), async () => 'claude')
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', done(5))
   await main.whenIdle()
@@ -251,7 +256,7 @@ test('the board sends a reply to an answer, quoted the way the Orca reply is', a
 
 test('a deleted answer does not come back when Orca repeats done, also after a restart', async () => {
   setReader(async () => reply('[확인요청] 로그인해 주세요'))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   let worker = await mountWorker(main, { host })
   const list = async () => (await worker.request('feed.get')).entries
   const finish = async (at: number) => (await worker.emit('agent.status.changed', done(at)), await main.whenIdle())
@@ -282,7 +287,7 @@ test('a done long after the chat was last active is a repeat; a fresh or undated
   let activeAt: number | undefined = now - 11 * min
   let text = '[확인요청] 옛 답'
   setReader(async () => ({ ...reply(text), activeAt }))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   const count = async () => (await worker.request('feed.get')).entries.length
   await worker.emit('agent.status.changed', done(now))
@@ -340,7 +345,7 @@ test('a call Orca refuses while busy is tried again, and one failed run does not
 test('an entry kept without a name gets one at the next start', async () => {
   let workspace: string | undefined
   setReader(async () => ({ sessionId: SID, workspace, text: '끝' }))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', { ...done(1), title: '' })
   await main.whenIdle()
@@ -373,14 +378,26 @@ test('one category never pushes out another: a flood of unread 보고 keeps read
   const ai = Array.from({ length: MAX_ENTRIES + 50 }, (_, i) => entry(`ai${i}`, 'ai', now - i * 1000, { read: true }))
   const all = [...ai, ...others, ...reports].sort((a, b) => b.at - a.at)
   const kept = trimEntries(all, now)
-  const ids = new Set(kept.map((e) => e.id))
-  for (const id of ['ask', 'sched', 'plain']) assert.ok(ids.has(id), id)
-  // Every unread 보고 stays (under 14 days), and AI keeps its own newest MAX_ENTRIES.
-  assert.equal(kept.filter((e) => e.tag === 'report' && !e.scheduled).length, 202)
-  assert.equal(kept.filter((e) => e.tag === 'ai').length, MAX_ENTRIES)
-  assert.ok(ids.has('ai0') && !ids.has(`ai${MAX_ENTRIES}`))
+  // Under 7 days and under the size limit, nothing goes.
+  assert.equal(kept.length, all.length)
   // The original order is kept.
-  assert.deepEqual(kept.map((e) => e.id), all.filter((e) => ids.has(e.id)).map((e) => e.id))
+  assert.deepEqual(kept.map((e) => e.id), all.map((e) => e.id))
+})
+
+test('AI, 보고 and untagged answers go after 7 days, read or not; 확인요청 and 예약 do not', () => {
+  const now = 100 * 24 * 60 * 60_000
+  const day = 86_400_000
+  const list = [
+    entry('rep-new', 'report', now - 6 * day),
+    entry('rep-old', 'report', now - 8 * day),
+    entry('ai-old', 'ai', now - 8 * day),
+    entry('none-old', 'none', now - 8 * day, { read: true }),
+    entry('ask-old', 'confirm', now - 30 * day, { read: true }),
+    entry('sched-old', 'report', now - 30 * day, { read: true, scheduled: true, runId: 'r1' })
+  ]
+  const ids = trimEntries(list, now).map((e) => e.id)
+  assert.deepEqual(ids, ['rep-new', 'ask-old', 'sched-old'])
+  assert.equal(EXPIRE_MS, 7 * day)
 })
 
 test('in a full category, recent unread stay first and the newest others fill the rest', () => {
@@ -426,7 +443,7 @@ test('a scheduled run goes under 예약, keeps its tag, and shows the run output
   setRuns(async () => [RUN_T])
   let text = '중간 보고'
   setReader(async () => ({ workspace: '[Agent] 지원사업', chat: RUN_T.title, text, state: 'done' }))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   const ev = { workspaceId: 'wt', paneKey: 'term-pane', terminalId: 'term_1', title: RUN_T.title, state: 'done' as const }
   await worker.emit('agent.status.changed', { ...ev, receivedAt: 2000 })
@@ -505,7 +522,7 @@ test('a terminal run answer takes its tag from the run once the run ends; in the
     return [{ ...run, status: automationId && asked >= 2 ? 'completed' : 'running' }]
   })
   setReader(async () => ({ workspace: '[Agent] 지원사업', chat: RUN_T.title, text: '공고 조회를 마치고 로그인 요청함', state: 'done' }))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   const ev = { workspaceId: 'wt', paneKey: 'term-pane', terminalId: 'term_1', title: RUN_T.title, state: 'done' as const }
   await worker.emit('agent.status.changed', { ...ev, receivedAt: 2000 })
@@ -538,7 +555,7 @@ test('a done that arrives while the same tab is still being read is handled afte
     if (calls === 1) await gate
     return reply(calls === 1 ? '[보고] 첫 답' : '[확인요청] 둘째 답')
   })
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', done(10))
   await worker.emit('agent.status.changed', done(20))
@@ -556,17 +573,17 @@ test('a done that arrives while the same tab is still being read is handled afte
 test('kept answers stop at the hard ceiling of each category', () => {
   const now = 100 * 86_400_000
   const many = Array.from({ length: MAX_KEPT + 30 }, (_, i) => entry(`k${i}`, 'confirm', now - i * 1000))
-  const reports = Array.from({ length: MAX_KEPT + 30 }, (_, i) => entry(`r${i}`, 'report', now - i * 1000))
-  const kept = trimEntries([...many, ...reports], now)
+  const runs = Array.from({ length: MAX_KEPT + 30 }, (_, i) => entry(`r${i}`, 'report', now - i * 1000, { scheduled: true, runId: `run${i}` }))
+  const kept = trimEntries([...many, ...runs], now)
   assert.equal(kept.filter((e) => e.tag === 'confirm').length, MAX_KEPT)
-  assert.equal(kept.filter((e) => e.tag === 'report').length, MAX_KEPT)
+  assert.equal(kept.filter((e) => e.scheduled).length, MAX_KEPT)
   assert.equal(kept[0].id, 'k0')
 })
 
 test('a scheduled run that ends quietly with NO_REPLY stays out; an unscheduled NO_REPLY is kept as before', async () => {
   setRuns(async () => [RUN_C])
   setReader(async () => reply('NO_REPLY'))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', done(5000))
   await main.whenIdle()
@@ -595,7 +612,7 @@ test('a 확인요청 right before another answer in the same stretch is kept too
   const ask = '[확인요청] 정리가 끝났습니다. 사무실 접속 제외를 켤지 정해 주세요.'
   const later = '[보고] 앞서 돌리던 점검 명령 하나가 중간에 멈췄습니다.'
   setReader(async () => ({ ...reply(later), earlier: ['중간 설명입니다.', ask] }))
-  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write'] })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
   const worker = await mountWorker(main, { host })
   await worker.emit('agent.status.changed', done(10))
   await main.whenIdle()
@@ -626,4 +643,194 @@ test('the last answer and the ones before it back to the user message are read f
   assert.equal(got.text, '[보고] b')
   assert.deepEqual(got.earlier, ['하는 중', '[확인요청] a'])
   assert.deepEqual(lastAssistant([m('user', 'x')]), { text: null, earlier: [] })
+})
+
+test('the feed stays under its size budget, dropping AI and read answers first, and splits into storable pieces', () => {
+  const now = 100 * 86_400_000
+  const long = '가'.repeat(100) // about 300 bytes, like a real preview
+  const mk = (id: string, tag: Entry['tag'], i: number, more: Partial<Entry> = {}) =>
+    entry(id, tag, now - i * 1000, { preview: long, sessionId: SID, workspace: '[Agent] 워크스페이스', chat: '[Agent] 워크스페이스 - Home', ...more })
+  const all = [
+    ...Array.from({ length: 2400 }, (_, i) => mk(`rep${i}`, 'report', i)),
+    ...Array.from({ length: 1400 }, (_, i) => mk(`ai${i}`, 'ai', i)),
+    ...Array.from({ length: 60 }, (_, i) => mk(`seen${i}`, 'confirm', i, { read: true })),
+    mk('ask', 'confirm', 5000),
+    mk('sched', 'report', 5001, { scheduled: true, runId: 'r1' })
+  ]
+  const kept = trimEntries(all, now)
+  assert.ok(bytesOf(all) > MAX_FEED_BYTES)
+  assert.ok(bytesOf(kept) <= MAX_FEED_BYTES)
+  assert.equal(bytesOf(kept), new TextEncoder().encode(JSON.stringify(kept)).length)
+  const ids = new Set(kept.map((e) => e.id))
+  // Only the oldest AI answers went; everything else stayed.
+  const ai = kept.filter((e) => e.tag === 'ai')
+  assert.ok(ai.length > 0 && ai.length < 1400)
+  assert.ok(ids.has('ai0') && !ids.has('ai1399'))
+  assert.equal(kept.length - ai.length, all.length - 1400)
+  // With more, read ones go next, then the oldest unread 보고; unread 확인요청 and 예약 stay to the end.
+  const more = [...all, ...Array.from({ length: 1500 }, (_, i) => mk(`x${i}`, 'report', i + 2400))]
+  const kept2 = trimEntries(more, now)
+  const ids2 = new Set(kept2.map((e) => e.id))
+  assert.ok(bytesOf(kept2) <= MAX_FEED_BYTES)
+  assert.equal(kept2.filter((e) => e.tag === 'ai' || e.read).length, 0)
+  assert.ok(ids2.has('ask') && ids2.has('sched') && ids2.has('rep0') && !ids2.has('x1499'))
+  // Each piece fits Orca's 256 KiB per key, all pieces fit the keys, and nothing is lost or reordered.
+  const pieces = chunkEntries(kept2)
+  assert.ok(pieces.length <= FEED_KEYS.length)
+  for (const p of pieces) assert.ok(bytesOf(p) <= CHUNK_BYTES && CHUNK_BYTES < 262144)
+  assert.deepEqual(pieces.flat().map((e) => e.id), kept2.map((e) => e.id))
+  // The whole store is written as indented JSON (about 1.2x) and must stay under 5 MiB.
+  assert.ok(MAX_FEED_BYTES * 1.3 < 5 * 1024 * 1024 - 300_000)
+})
+
+test('the board answers to loopback and tailnet names only', async () => {
+  const { allowedHost } = await import('./board')
+  for (const h of ['127.0.0.1:47815', 'localhost:47815', '100.107.217.75:47816', 'desktop-qtpsho0.tail5cc1f8.ts.net:47816', 'DESKTOP-QTPSHO0:47816'])
+    assert.ok(allowedHost(h, 'DESKTOP-QTPSHO0'), h)
+  for (const h of ['evil.com', '192.168.0.5:47815', '100.200.1.1', '100.63.0.1', 'ts.net.evil.com', 'other-pc:47816', ''])
+    assert.ok(!allowedHost(h, 'DESKTOP-QTPSHO0'), h)
+})
+
+test('the board address setting is read with its token, and event streams are split into states', async () => {
+  const { parseRemote, parseEvents } = await import('./remote')
+  const r = parseRemote(' http://desktop-qtpsho0.tail5cc1f8.ts.net:47816/?t=0123456789abcdef0123 ')
+  assert.deepEqual(r, {
+    origin: 'http://desktop-qtpsho0.tail5cc1f8.ts.net:47816',
+    token: '0123456789abcdef0123',
+    url: 'http://desktop-qtpsho0.tail5cc1f8.ts.net:47816/?t=0123456789abcdef0123'
+  })
+  for (const bad of ['', '   ', 'desktop-qtpsho0:47816', 'http://pc:47816/', 'http://pc:47816/?t=short', 'file:///c:/x?t=0123456789abcdef0123', 42, null])
+    assert.equal(parseRemote(bad), null, String(bad))
+  const s1 = { entries: [{ id: 'a' }], filter: {} }
+  const { states, rest } = parseEvents(`: ping\n\nevent: state\ndata: ${JSON.stringify(s1)}\n\nevent: state\r\ndata: {"entr`)
+  assert.equal(states.length, 1)
+  assert.equal(states[0].entries[0].id, 'a')
+  assert.equal(rest, 'event: state\ndata: {"entr')
+})
+
+test('with the board address set, the list, filter and actions follow the other computer, and local chats are not collected', async () => {
+  const { startBoard } = await import('./board')
+  const now = 60 * 60_000
+  const mk = (id: string, tag: Entry['tag'], read = false): Entry => ({ id, tag, preview: id, workspace: '[Agent] Shop', chat: 'C', at: now - 1000, read, sessionId: SID })
+  let office = { entries: [mk('o1', 'confirm'), mk('o2', 'report')], filter: { confirm: true, scheduled: true, report: true, ai: false, none: true } }
+  const calls: string[] = []
+  const officeBoard = await startBoard(
+    'officetoken0123456789',
+    {
+      state: async () => office,
+      setFilter: async (f: any) => {
+        calls.push(`filter ${f.report}`)
+        office = { ...office, filter: f }
+        officeBoard.push(office)
+      },
+      open: async (id) => (calls.push(`open ${id}`), { opened: true }),
+      message: async (id) => ({ ok: true, text: `전문 ${id}` }),
+      reply: async (id, text) => (calls.push(`reply ${id} ${text}`), { ok: true }),
+      markRead: async (ids) => {
+        calls.push(`read ${ids.join(',')}`)
+        office = { ...office, entries: office.entries.map((e) => (ids.includes(e.id) ? { ...e, read: true } : e)) }
+        officeBoard.push(office)
+      },
+      remove: async (ids) => {
+        calls.push(`remove ${ids.join(',')}`)
+        office = { ...office, entries: office.entries.filter((e) => !ids.includes(e.id)) }
+        officeBoard.push(office)
+      }
+    },
+    0
+  )
+  const url = officeBoard.url
+  setReader(async () => reply('[확인요청] 이 컴퓨터의 채팅'))
+  const host = mockHost({
+    settings: { remoteBoard: url },
+    capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own']
+  })
+  const worker = await mountWorker(main, { host })
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 100 && !ok(); i++) await wait(20)
+    assert.ok(ok())
+  }
+  const feed = () => (host.data().storage.feed as any[] | undefined) ?? []
+  await until(() => feed().length === 2)
+  assert.deepEqual(feed().map((e) => e.id), ['o1', 'o2'])
+
+  // A chat that finishes on this computer is not collected meanwhile.
+  await worker.emit('agent.status.changed', done(10))
+  await main.whenIdle()
+  assert.deepEqual(feed().map((e) => e.id), ['o1', 'o2'])
+
+  // Read, delete, full answer and reply go to the other computer.
+  const read: any = await worker.request('feed.markRead', { ids: ['o1'] })
+  assert.equal(read.entries.find((e: Entry) => e.id === 'o1').read, true)
+  const m: any = await worker.request('feed.message', { id: 'o2' })
+  assert.equal(m.text, '전문 o2')
+  const rp: any = await worker.request('feed.reply', { id: 'o2', text: '네' })
+  assert.equal(rp.ok, true)
+  const op: any = await worker.request('feed.open', { id: 'o2' })
+  assert.equal(op.opened, true)
+  await worker.request('feed.remove', { ids: ['o2'] })
+  await until(() => feed().length === 1)
+
+  // The filter goes both ways without bouncing.
+  // (as the panel or this computer's own big window would change it)
+  const local = new URL((await main.boardUrl())!)
+  await fetch(`${local.origin}/api/filter?t=${local.searchParams.get('t')}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ filter: { confirm: true, scheduled: true, report: false, ai: false, none: true } })
+  })
+  await until(() => calls.includes('filter false'))
+  office = { ...office, filter: { ...office.filter, ai: true } }
+  officeBoard.push(office)
+  await until(() => (host.data().storage.filter as any)?.ai === true)
+  assert.deepEqual(calls.filter((c) => c.startsWith('filter')), ['filter false'])
+  assert.deepEqual(calls.filter((c) => !c.startsWith('filter')), ['read o1', 'reply o2 네', 'open o2', 'remove o2'])
+
+  // The big window opens the other computer's board.
+  launched.length = 0
+  await worker.request('board.open')
+  assert.deepEqual(launched, [url])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+  await officeBoard.close()
+  setReader(null)
+})
+
+test('versions compare by number, and the raw manifest of a GitHub install is found', () => {
+  assert.equal(compareVersions('0.2.10', '0.2.9'), 1)
+  assert.equal(compareVersions('0.2.2', '0.2.2'), 0)
+  assert.equal(compareVersions('0.2', '0.2.1'), -1)
+  assert.equal(manifestUrlOf('https://github.com/ajh322/orca-activity-filter'), 'https://raw.githubusercontent.com/ajh322/orca-activity-filter/HEAD/orca-plugin.json')
+  assert.equal(manifestUrlOf('https://github.com/ajh322/orca-activity-filter.git'), 'https://raw.githubusercontent.com/ajh322/orca-activity-filter/HEAD/orca-plugin.json')
+  assert.equal(manifestUrlOf('https://gitlab.com/a/b'), null)
+})
+
+test('a newer version is offered in the panel; one that asks for new access waits for the approve press', async () => {
+  const runs: (string | undefined)[] = []
+  setUpdater({
+    check: async () => ({ key: 'ajh322.activity-filter', current: '0.2.1', latest: '0.2.2' }),
+    run: async (_key, approve) => {
+      runs.push(approve)
+      return approve ? { ok: true } : { ok: false, error: '승인 필요', approval: { fingerprint: 'ap1-xyz', message: 'Read and change the plugin\'s own settings' } }
+    }
+  })
+  main.setTiming({ updateFirstMs: 0 })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
+  const worker = await mountWorker(main, { host })
+  for (let i = 0; i < 50 && !host.data().storage.update; i++) await wait(10)
+  assert.equal((host.data().storage.update as any).latest, '0.2.2')
+  // Approving before Orca has listed anything does nothing.
+  const early: any = await worker.request('update.run', { approve: true })
+  assert.equal(early.ok, false)
+  assert.deepEqual(runs, [])
+  const first: any = await worker.request('update.run', { approve: false })
+  assert.equal(first.needsApproval, true)
+  assert.equal((host.data().storage.update as any).approval.fingerprint, 'ap1-xyz')
+  const second: any = await worker.request('update.run', { approve: true })
+  assert.equal(second.ok, true)
+  assert.deepEqual(runs, [undefined, 'ap1-xyz'])
+  assert.equal(host.data().storage.update, undefined)
+  await worker.deactivate()
+  main.setTiming({ updateFirstMs: 60 * 60_000 })
+  setUpdater({ check: async () => null, run: async () => ({ ok: false, error: 'test' }) })
 })

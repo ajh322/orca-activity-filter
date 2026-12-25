@@ -51,7 +51,7 @@ type ListedAgent = {
 
 let cliPath: string | undefined
 
-function resolveCli(): string {
+export function resolveCli(): string {
   if (cliPath) return cliPath
   const candidates: string[] = []
   const fromEnv = process.env.ORCA_CLI_PATH
