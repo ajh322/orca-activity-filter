@@ -3,7 +3,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import { retrying, setReader, shared, type ReadResult } from './reader'
 import { setMessenger, type MessageQuery } from './message'
-import { setRemoteOpening, setRevealer, tabIdOf } from './reveal'
+import { setRemoteOpening, setRevealer, setTerminalLocator, tabIdOf } from './reveal'
 import { setReplier, type ReplyQuery } from './reply'
 import { compareVersions, manifestUrlOf, setUpdater } from './update'
 import { bytesOf, chunkEntries, CHUNK_BYTES, EXPIRE_MS, MAX_ENTRIES, MAX_FEED_BYTES, MAX_KEPT, trimEntries } from './worker'
@@ -736,7 +736,10 @@ test('with the board address set, the list, filter and actions follow the other 
         office = { ...office, entries: office.entries.filter((e) => !ids.includes(e.id)) }
         officeBoard.push(office)
       },
-      where: async () => ({ ok: true, sessionId: SID, worktreeId: 'repo1::C:/ws', tabId: `structured-agent-session-${SID}` })
+      where: async (id) =>
+        id === 't1'
+          ? { ok: true, terminalId: 'term_1', worktreeId: 'repo2::C:/run', tabId: 'tab-t', leafId: 'leaf-1' }
+          : { ok: true, sessionId: SID, worktreeId: 'repo1::C:/ws', tabId: `structured-agent-session-${SID}` }
     },
     0
   )
@@ -776,6 +779,13 @@ test('with the board address set, the list, filter and actions follow the other 
   assert.deepEqual(shownHere, [{ worktreeId: 'repo1::C:/ws', tabId: `structured-agent-session-${SID}` }])
   await worker.request('feed.remove', { ids: ['o2'] })
   await until(() => feed().length === 1)
+  // A scheduled run's terminal tab opens the same way, at its pane.
+  office = { ...office, entries: [...office.entries, { ...mk('t1', 'scheduled'), sessionId: undefined, terminalId: 'term_1', scheduled: true }] }
+  officeBoard.push(office)
+  await until(() => feed().length === 2)
+  const ot: any = await worker.request('feed.open', { id: 't1' })
+  assert.equal(ot.opened, true)
+  assert.deepEqual(shownHere[1], { worktreeId: 'repo2::C:/run', tabId: 'tab-t', leafId: 'leaf-1' })
 
   // The filter goes both ways without bouncing.
   // (as the panel or this computer's own big window would change it)
@@ -790,7 +800,7 @@ test('with the board address set, the list, filter and actions follow the other 
   officeBoard.push(office)
   await until(() => (host.data().storage.filter as any)?.ai === true)
   assert.deepEqual(calls.filter((c) => c.startsWith('filter')), ['filter false'])
-  assert.deepEqual(calls.filter((c) => !c.startsWith('filter')), ['read o1', 'reply o2 네', 'read o2', 'remove o2'])
+  assert.deepEqual(calls.filter((c) => !c.startsWith('filter')), ['read o1', 'reply o2 네', 'read o2', 'remove o2', 'read t1'])
 
   // The big window is this computer's own, showing the copied list.
   launched.length = 0
@@ -816,7 +826,16 @@ test('a chat tab is named by the pane key before its last colon, and the board t
   const local = new URL((await main.boardUrl())!)
   const where = await (await fetch(`${local.origin}/api/where?t=${local.searchParams.get('t')}&id=${id}`)).json()
   assert.deepEqual(where, { ok: true, sessionId: SID, worktreeId: 'repo1::C:/ws', tabId: 'tab-9' })
+  // A terminal (a scheduled run's tab) is found by its handle, down to its pane.
+  setTerminalLocator(async (t) => (t === 'term_7' ? { worktreeId: 'repo1::C:/ws', tabId: 'tab-t', leafId: 'leaf-7' } : null))
+  setReader(async () => ({ workspace: '[Agent] 지원사업', chat: '터미널', text: '[보고] 터미널 끝', state: 'done' }))
+  await worker.emit('agent.status.changed', { workspaceId: 'wt', paneKey: 'term-pane-7', terminalId: 'term_7', title: '터미널', state: 'done', receivedAt: 5000 })
+  await main.whenIdle()
+  const tid = (host.data().storage.feed as any[]).find((e) => e.terminalId === 'term_7').id
+  const tw = await (await fetch(`${local.origin}/api/where?t=${local.searchParams.get('t')}&id=${tid}`)).json()
+  assert.deepEqual(tw, { ok: true, terminalId: 'term_7', worktreeId: 'repo1::C:/ws', tabId: 'tab-t', leafId: 'leaf-7' })
   await worker.deactivate()
+  setTerminalLocator(null)
   setRemoteOpening(null, null)
   setReader(null)
 })
@@ -844,18 +863,36 @@ test('a newer version is offered in the panel; one that asks for new access wait
   const worker = await mountWorker(main, { host })
   for (let i = 0; i < 50 && !host.data().storage.update; i++) await wait(10)
   assert.equal((host.data().storage.update as any).latest, '0.2.2')
-  // Approving before Orca has listed anything does nothing.
-  const early: any = await worker.request('update.run', { approve: true })
-  assert.equal(early.ok, false)
-  assert.deepEqual(runs, [])
-  const first: any = await worker.request('update.run', { approve: false })
-  assert.equal(first.needsApproval, true)
+  // The automatic try finds that it asks for new access, and leaves it for the approve press.
+  for (let i = 0; i < 50 && !(host.data().storage.update as any)?.approval; i++) await wait(10)
   assert.equal((host.data().storage.update as any).approval.fingerprint, 'ap1-xyz')
+  assert.deepEqual(runs, [undefined])
   const second: any = await worker.request('update.run', { approve: true })
   assert.equal(second.ok, true)
   assert.deepEqual(runs, [undefined, 'ap1-xyz'])
   assert.equal(host.data().storage.update, undefined)
   await worker.deactivate()
   main.setTiming({ updateFirstMs: 60 * 60_000 })
+  setUpdater({ check: async () => null, run: async () => ({ ok: false, error: 'test' }) })
+})
+
+test('opening the panel or the big window installs a newer version that needs no new access, at most once a minute', async () => {
+  let latest: string | null = '0.2.5'
+  const runs: string[] = []
+  setUpdater({
+    check: async () => (latest ? { key: 'ajh322.activity-filter', current: '0.2.4', latest } : null),
+    run: async (key) => (runs.push(key), (latest = null), { ok: true })
+  })
+  const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })
+  const worker = await mountWorker(main, { host })
+  assert.deepEqual(await worker.request('update.auto'), { ok: true })
+  assert.deepEqual(runs, ['ajh322.activity-filter'])
+  assert.equal(host.data().storage.update, undefined)
+  // A second opening right after does not ask GitHub again.
+  latest = '0.2.6'
+  await worker.request('update.auto')
+  await worker.request('board.open')
+  assert.deepEqual(runs, ['ajh322.activity-filter'])
+  await worker.deactivate()
   setUpdater({ check: async () => null, run: async () => ({ ok: false, error: 'test' }) })
 })

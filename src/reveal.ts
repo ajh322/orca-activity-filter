@@ -86,9 +86,14 @@ export const pipeRevealer: Revealer = (sessionId) =>
     (e: unknown): RevealResult => ({ ok: false, error: String((e as Error)?.message ?? e) })
   )
 
-/** Where a chat's tab is: its workspace (`<repo id>::<path>`) and tab, as its own host names them. */
-export type ChatPlace = { worktreeId: string; tabId: string }
+/**
+ * Where a chat's or terminal's tab is: its workspace (`<repo id>::<path>`), tab and, for a
+ * terminal, its pane, as its own host names them.
+ */
+export type ChatPlace = { worktreeId: string; tabId: string; leafId?: string }
 export type Locator = (sessionId: string) => Promise<ChatPlace | null>
+/** The same for a terminal, by the handle Orca gave it (`term_…`). */
+export type TerminalLocator = (terminalId: string) => Promise<ChatPlace | null>
 /** Opens a chat that lives on a paired Orca server in this computer's own Orca window. */
 export type RemoteOpener = (place: ChatPlace) => Promise<RevealResult>
 
@@ -105,6 +110,14 @@ export const cliLocator: Locator = async (sessionId) => {
   return { worktreeId: a.worktreeId, tabId: tabIdOf(a.paneKey) ?? `agent-session:${sessionId}` }
 }
 
+/** `terminal.show` names a terminal's workspace, tab and pane; a closed terminal is not found. */
+export const pipeTerminalLocator: TerminalLocator = async (terminalId) => {
+  const r = await runtimeCall('terminal.show', { terminal: terminalId })
+  const t = r?.terminal
+  if (typeof t?.worktreeId !== 'string' || !t.worktreeId || typeof t?.tabId !== 'string' || !t.tabId) return null
+  return { worktreeId: t.worktreeId, tabId: t.tabId, ...(typeof t.leafId === 'string' && t.leafId ? { leafId: t.leafId } : {}) }
+}
+
 /**
  * The way Orca's own CLI shows a paired server's terminal here (paired-terminal-desktop-reveal):
  * this computer's runtime gets `terminal.reveal` with the server as `runtime:<environment id>`, and
@@ -117,7 +130,7 @@ export const pipeRemoteOpener: RemoteOpener = async (place) => {
     .map((e: any) => e?.id)
     .filter((id: unknown): id is string => typeof id === 'string' && !!id)
   if (!ids.length) return { ok: false, error: '이 컴퓨터의 Orca에 연결된 서버가 없습니다' }
-  let error = 'Orca 창에서 그 채팅을 찾지 못했습니다'
+  let error = 'Orca 창에서 그 탭을 찾지 못했습니다'
   for (const id of ids) {
     try {
       const r = await runtimeCall('terminal.reveal', { ...place, executionHostId: `runtime:${encodeURIComponent(id)}` })
@@ -131,10 +144,19 @@ export const pipeRemoteOpener: RemoteOpener = async (place) => {
 
 const LOCATOR = Symbol.for('activity-filter.locator')
 const OPENER = Symbol.for('activity-filter.remoteOpener')
+const TERMINAL_LOCATOR = Symbol.for('activity-filter.terminalLocator')
 const slots = globalThis as unknown as Record<symbol, any>
 
 export function getLocator(): Locator {
   return slots[LOCATOR] ?? cliLocator
+}
+
+export function getTerminalLocator(): TerminalLocator {
+  return slots[TERMINAL_LOCATOR] ?? pipeTerminalLocator
+}
+
+export function setTerminalLocator(locator: TerminalLocator | null): void {
+  slots[TERMINAL_LOCATOR] = locator ?? undefined
 }
 
 export function getRemoteOpener(): RemoteOpener {

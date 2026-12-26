@@ -9,7 +9,7 @@ import { getMessenger, type MessageResult } from './message'
 import { getReader, type Reader } from './reader'
 import { agentLabelOf, getAgentOf, getReplier, replyMessage, type ReplyResult } from './reply'
 import { followRemote, parseRemote, remoteCall, type Remote } from './remote'
-import { getLocator, getRemoteOpener, getRevealer } from './reveal'
+import { getLocator, getRemoteOpener, getRevealer, getTerminalLocator } from './reveal'
 import { getUpdater, type UpdateInfo } from './update'
 import { cleanOutput, getRuns, isRunGoing, lastAgentMessage, matchRun, type Run } from './schedule'
 import { cut, fingerprint, parseTag, sessionIdFromPaneKey } from './tags'
@@ -29,6 +29,7 @@ export const REMOTE_SETTING = 'remoteBoard'
 export const UPDATE_KEY = 'update'
 const UPDATE_FIRST_MS = 30_000
 const UPDATE_EVERY_MS = 12 * 60 * 60_000
+const UPDATE_GAP_MS = 60_000
 type StoredUpdate = UpdateInfo & { approval?: { fingerprint: string; message: string } }
 /** Newest answers kept in each category (categoryOf), read or not. */
 export const MAX_ENTRIES = 200
@@ -549,28 +550,41 @@ export default function activate(orca: OrcaWorkerApi): void {
    */
   async function openRemote(r: Remote, entry: Entry): Promise<{ opened: boolean; error?: string }> {
     await markRead([entry.id]).catch(() => undefined)
-    if (!entry.sessionId || entry.terminalId) return { opened: false, error: '터미널 에이전트는 이 컴퓨터에서 열 수 없습니다' }
+    const what = entry.terminalId ? `terminal ${entry.terminalId}` : `chat ${entry.sessionId}`
+    if (!entry.sessionId && !entry.terminalId) return { opened: false, error: '어느 채팅인지 알 수 없습니다' }
     const where = await remoteCall(r, `/api/where?id=${encodeURIComponent(entry.id)}`).catch((e: unknown) => ({
       ok: false,
       error: String((e as Error)?.message ?? e)
     }))
     if (!where?.ok || typeof where.worktreeId !== 'string') {
-      return { opened: false, error: where?.error ?? '사무실 보드가 채팅 위치를 알려 주지 않았습니다 (사무실 플러그인을 업데이트해 주세요)' }
+      return { opened: false, error: where?.error ?? '사무실 보드가 위치를 알려 주지 않았습니다 (사무실 플러그인을 업데이트해 주세요)' }
     }
-    const tabId = typeof where.tabId === 'string' ? where.tabId : `agent-session:${entry.sessionId}`
-    const res = await getRemoteOpener()({ worktreeId: where.worktreeId, tabId }).catch((e: unknown) => ({
+    const tabId = typeof where.tabId === 'string' ? where.tabId : entry.terminalId ? undefined : `agent-session:${entry.sessionId}`
+    if (!tabId) return { opened: false, error: '사무실 보드가 탭을 알려 주지 않았습니다' }
+    const place = { worktreeId: where.worktreeId, tabId, ...(typeof where.leafId === 'string' ? { leafId: where.leafId } : {}) }
+    const res = await getRemoteOpener()(place).catch((e: unknown) => ({
       ok: false as const,
       error: String((e as Error)?.message ?? e)
     }))
-    orca.log(`open remote chat ${entry.sessionId}: ${res.ok ? 'shown' : `not shown (${res.error})`}`)
+    orca.log(`open remote ${what}: ${res.ok ? 'shown' : `not shown (${res.error})`}`)
     return res.ok ? { opened: true } : { opened: false, error: res.error }
   }
 
-  /** Where an entry's chat tab is on this computer, for a paired computer's board (openRemote). */
-  async function whereOf(id: string): Promise<{ ok: boolean; sessionId?: string; worktreeId?: string; tabId?: string; error?: string }> {
+  /**
+   * Where an entry's tab is on this computer, for a paired computer's board (openRemote): a chat by
+   * its session, a terminal (a scheduled run's tab) by its handle.
+   */
+  async function whereOf(
+    id: string
+  ): Promise<{ ok: boolean; sessionId?: string; terminalId?: string; worktreeId?: string; tabId?: string; leafId?: string; error?: string }> {
     const entry = (await load()).find((e) => e.id === id)
     if (!entry) return { ok: false, error: '항목이 없습니다' }
-    if (!entry.sessionId || entry.terminalId) return { ok: false, error: '터미널 에이전트는 다른 컴퓨터에서 열 수 없습니다' }
+    if (entry.terminalId) {
+      const place = await getTerminalLocator()(entry.terminalId).catch(() => null)
+      if (!place) return { ok: false, error: '그 터미널을 찾지 못했습니다 (탭이 닫혔을 수 있습니다)' }
+      return { ok: true, terminalId: entry.terminalId, ...place }
+    }
+    if (!entry.sessionId) return { ok: false, error: '어느 채팅인지 알 수 없습니다' }
     const place = await getLocator()(entry.sessionId).catch(() => null)
     if (!place) return { ok: false, error: '그 채팅을 찾지 못했습니다 (닫혔거나 지워졌을 수 있습니다)' }
     return { ok: true, sessionId: entry.sessionId, ...place }
@@ -662,6 +676,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function openBoard(): Promise<{ opened: boolean; url?: string; error?: string }> {
     // With the board address set this computer's own window still opens: it shows the copied list,
     // and opening a chat there shows it here, not on the other computer's screen.
+    void autoUpdate('board opened')
     const b = await board
     if (!b) return { opened: false, error: '큰 창용 서버를 시작하지 못했습니다' }
     try {
@@ -704,16 +719,43 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (JSON.stringify(next) !== JSON.stringify(was)) await orca.storage.set(UPDATE_KEY, next as any)
   }
 
+  /**
+   * Checks GitHub and installs a newer version straight away, unless it asks for new access: that
+   * one waits in the panel for the person's approval. Runs after start, every 12 hours, and each
+   * time the panel or the big window opens; checks closer than a minute apart are skipped.
+   */
+  let autoRun: Promise<void> | undefined
+  let autoAt = -Infinity
+  function autoUpdate(why: string): Promise<void> {
+    if (autoRun) return autoRun
+    if (Date.now() - autoAt < UPDATE_GAP_MS) return Promise.resolve()
+    autoAt = Date.now()
+    autoRun = (async () => {
+      await checkUpdate()
+      const info = (await orca.storage.get(UPDATE_KEY)) as StoredUpdate | null
+      if (!info || info.approval) return
+      const r = await getUpdater().run(info.key)
+      orca.log(`update ${info.current} to ${info.latest} (${why}): ${r.ok ? 'done' : r.error}`)
+      if (r.ok) await orca.storage.delete(UPDATE_KEY)
+      else if (r.approval) await orca.storage.set(UPDATE_KEY, { ...info, approval: r.approval } as any)
+    })()
+      .catch((e: unknown) => orca.log(`update check failed: ${String(e)}`))
+      .finally(() => (autoRun = undefined))
+    return autoRun
+  }
+
   function scheduleUpdateCheck(ms: number): void {
     clearTimeout(G[UPDATE_TIMER])
     const t = (G[UPDATE_TIMER] = setTimeout(() => {
-      void checkUpdate()
-        .catch((e: unknown) => orca.log(`update check failed: ${String(e)}`))
-        .finally(() => scheduleUpdateCheck(UPDATE_EVERY_MS))
+      void autoUpdate('timer').finally(() => scheduleUpdateCheck(UPDATE_EVERY_MS))
     }, ms))
     ;(t as unknown as { unref?: () => void }).unref?.()
   }
   scheduleUpdateCheck(timing.updateFirstMs ?? UPDATE_FIRST_MS)
+  orca.panels.handle('update.auto', async () => {
+    await autoUpdate('panel opened')
+    return { ok: true }
+  })
 
   /** `approve`: the person pressed the button that approves the access Orca listed. */
   orca.panels.handle('update.run', async (input) => {

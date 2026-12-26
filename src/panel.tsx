@@ -180,6 +180,11 @@ function renderRow(e: Entry) {
   )
 }
 
+/** Each time the panel opens, the worker looks for a newer version and installs it (worker.ts autoUpdate). */
+export function setup(): void {
+  void plugin.request('update.auto').catch(() => undefined)
+}
+
 export default function Panel() {
   const ids = new Set<string>()
   const list = feed.flatMap((a) => entriesOf(read(a))).filter((e) => !ids.has(e.id) && !!ids.add(e.id))

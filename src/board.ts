@@ -25,7 +25,7 @@ export type BoardActions = {
   markRead(ids: string[]): Promise<void>
   remove(ids: string[]): Promise<void>
   /** Where an entry's chat tab is, so another computer paired to this one can open it itself. */
-  where?(id: string): Promise<{ ok: boolean; sessionId?: string; worktreeId?: string; tabId?: string; error?: string }>
+  where?(id: string): Promise<{ ok: boolean; sessionId?: string; terminalId?: string; worktreeId?: string; tabId?: string; leafId?: string; error?: string }>
 }
 
 export type Board = {
