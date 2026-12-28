@@ -54,8 +54,9 @@ let cliPath: string | undefined
 export function resolveCli(): string {
   if (cliPath) return cliPath
   const candidates: string[] = []
-  const fromEnv = process.env.ORCA_CLI_PATH
-  if (fromEnv) candidates.push(fromEnv)
+  // Orca 1.4.324 and later hand every plugin worker its own CLI's full path; older ones and
+  // development setups fall through to the guesses below.
+  for (const fromEnv of [process.env.ORCA_CLI_COMMAND, process.env.ORCA_CLI_PATH]) if (fromEnv) candidates.push(fromEnv)
   const exeDir = dirname(process.execPath)
   if (process.platform === 'win32') {
     candidates.push(join(exeDir, 'resources', 'bin', 'orca.exe'))
