@@ -3,7 +3,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import { retrying, setReader, shared, type ReadResult } from './reader'
 import { setMessenger, type MessageQuery } from './message'
-import { setRemoteOpening, setRevealer, setTerminalLocator, tabIdOf } from './reveal'
+import { chatTabId, setRemoteOpening, setRevealer, setTerminalLocator } from './reveal'
 import { setReplier, type ReplyQuery } from './reply'
 import { compareVersions, manifestUrlOf, setUpdater } from './update'
 import { bytesOf, chunkEntries, CHUNK_BYTES, EXPIRE_MS, MAX_ENTRIES, MAX_FEED_BYTES, MAX_KEPT, trimEntries } from './worker'
@@ -772,11 +772,12 @@ test('with the board address set, the list, filter and actions follow the other 
   assert.equal(m.text, '전문 o2')
   const rp: any = await worker.request('feed.reply', { id: 'o2', text: '네' })
   assert.equal(rp.ok, true)
-  // Opening shows the chat in this computer's window, at the place the other computer gives,
+  // Opening shows the chat in this computer's window, in the workspace the other computer gives and
+  // by the tab name Orca reveals chats by (the office stub still says the older one),
   // and leaves the other computer's screen alone.
   const op: any = await worker.request('feed.open', { id: 'o2' })
   assert.equal(op.opened, true)
-  assert.deepEqual(shownHere, [{ worktreeId: 'repo1::C:/ws', tabId: `structured-agent-session-${SID}` }])
+  assert.deepEqual(shownHere, [{ worktreeId: 'repo1::C:/ws', tabId: `agent-session:${SID}` }])
   await worker.request('feed.remove', { ids: ['o2'] })
   await until(() => feed().length === 1)
   // A scheduled run's terminal tab opens the same way, at its pane.
@@ -814,8 +815,7 @@ test('with the board address set, the list, filter and actions follow the other 
 })
 
 test('a chat tab is named by the pane key before its last colon, and the board tells where a chat is', async () => {
-  assert.equal(tabIdOf(`structured-agent-session-${SID}:0c127944`), `structured-agent-session-${SID}`)
-  assert.equal(tabIdOf(undefined), undefined)
+  assert.equal(chatTabId(SID), `agent-session:${SID}`)
   setReader(async () => reply('[보고] 끝'))
   setRemoteOpening(async (sid) => (sid === SID ? { worktreeId: 'repo1::C:/ws', tabId: 'tab-9' } : null), null)
   const host = mockHost({ capabilities: ['agent:read', 'storage:own', 'workspace:write', 'settings:own'] })

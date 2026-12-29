@@ -9,7 +9,7 @@ import { getMessenger, type MessageResult } from './message'
 import { getReader, type Reader } from './reader'
 import { agentLabelOf, getAgentOf, getReplier, replyMessage, type ReplyResult } from './reply'
 import { followRemote, parseRemote, remoteCall, type Remote } from './remote'
-import { getLocator, getRemoteOpener, getRevealer, getTerminalLocator } from './reveal'
+import { chatTabId, getLocator, getRemoteOpener, getRevealer, getTerminalLocator } from './reveal'
 import { getUpdater, type UpdateInfo } from './update'
 import { cleanOutput, getRuns, isRunGoing, lastAgentMessage, matchRun, type Run } from './schedule'
 import { cut, fingerprint, parseTag, sessionIdFromPaneKey } from './tags'
@@ -559,7 +559,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!where?.ok || typeof where.worktreeId !== 'string') {
       return { opened: false, error: where?.error ?? '사무실 보드가 위치를 알려 주지 않았습니다 (사무실 플러그인을 업데이트해 주세요)' }
     }
-    const tabId = typeof where.tabId === 'string' ? where.tabId : entry.terminalId ? undefined : `agent-session:${entry.sessionId}`
+    // A chat's tab is named the way Orca reveals chats (chatTabId), whatever an older board said.
+    const tabId = entry.terminalId ? (typeof where.tabId === 'string' ? where.tabId : undefined) : chatTabId(entry.sessionId!)
     if (!tabId) return { opened: false, error: '사무실 보드가 탭을 알려 주지 않았습니다' }
     const place = { worktreeId: where.worktreeId, tabId, ...(typeof where.leafId === 'string' ? { leafId: where.leafId } : {}) }
     const res = await getRemoteOpener()(place).catch((e: unknown) => ({

@@ -97,17 +97,20 @@ export type TerminalLocator = (terminalId: string) => Promise<ChatPlace | null>
 /** Opens a chat that lives on a paired Orca server in this computer's own Orca window. */
 export type RemoteOpener = (place: ChatPlace) => Promise<RevealResult>
 
-/** `structured-agent-session-<id>:<leaf>` names the tab before its last colon. */
-export function tabIdOf(paneKey: string | undefined): string | undefined {
-  const i = paneKey ? paneKey.lastIndexOf(':') : -1
-  return i > 0 ? paneKey!.slice(0, i) : undefined
+/**
+ * A chat's tab is named `agent-session:<session id>`: Orca 1.4.326 and later (stablyai/orca#89093)
+ * show that chat when a paired computer reveals a tab of that form. Earlier versions open only its
+ * workspace whatever the tab is called.
+ */
+export function chatTabId(sessionId: string): string {
+  return `agent-session:${sessionId}`
 }
 
 export const cliLocator: Locator = async (sessionId) => {
   const list = await runCli(['agent', 'list'])
   const a = (Array.isArray(list?.agents) ? list.agents : []).find((x: any) => x?.orcaSessionId === sessionId)
   if (typeof a?.worktreeId !== 'string' || !a.worktreeId) return null
-  return { worktreeId: a.worktreeId, tabId: tabIdOf(a.paneKey) ?? `agent-session:${sessionId}` }
+  return { worktreeId: a.worktreeId, tabId: chatTabId(sessionId) }
 }
 
 /** `terminal.show` names a terminal's workspace, tab and pane; a closed terminal is not found. */
